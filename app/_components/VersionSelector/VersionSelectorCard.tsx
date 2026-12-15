@@ -118,7 +118,7 @@ export default function VersionSelectorCard({ uniqueId, serverType = 'vanilla', 
             </p>
 
             <label className={styles.field}>
-                Version (current: <strong>{currentVersion || 'LATEST'}</strong>)
+                <span>Version (current: <strong>{currentVersion || 'LATEST'}</strong>)</span>
                 {manualMode ? (
                     <input
                         className={styles.input}
