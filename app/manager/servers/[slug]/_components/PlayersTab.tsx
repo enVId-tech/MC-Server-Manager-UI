@@ -13,8 +13,10 @@ import {
     FaLocationArrow,
     FaSearch,
     FaServer,
+    FaShieldAlt,
     FaSignOutAlt,
     FaSyncAlt,
+    FaTrashAlt,
     FaUserCheck,
     FaUsers,
     FaUserShield,
@@ -35,8 +37,24 @@ interface ManagedPlayer {
     bannedBy?: string;
     bannedExpires?: string;
     lastSeen?: string;
+    lastServerLogin?: string;
+    lastMinecraftLogin?: string;
     currentServer?: string;
     bedrock?: boolean;
+}
+
+interface PlayerServerProperties {
+    whiteList: boolean;
+    enforceWhitelist: boolean;
+    opPermissionLevel: number;
+    functionPermissionLevel: number;
+    maxPlayers: number;
+    allowFlight: boolean;
+    spawnProtection: number;
+    enforceSecureProfile: boolean;
+    hideOnlinePlayers: boolean;
+    broadcastConsoleToOps: boolean;
+    broadcastRconToOps: boolean;
 }
 
 type PlayerActionType =
@@ -140,6 +158,8 @@ export default function PlayersTab({ info, running, onChanged }: {
 
     const [manualUsername, setManualUsername] = useState('');
     const [manualAction, setManualAction] = useState<'ban' | 'unban' | 'op' | 'deop' | 'whitelist-add' | 'whitelist-remove'>('ban');
+    const [playerProps, setPlayerProps] = useState<PlayerServerProperties | null>(null);
+    const [savingProps, setSavingProps] = useState(false);
 
     const loadPlayers = useCallback(async () => {
         try {
@@ -153,6 +173,9 @@ export default function PlayersTab({ info, running, onChanged }: {
                 setMaxPlayers(typeof body.max === 'number' ? body.max : null);
                 setProxyServers(Array.isArray(body.proxyServers) ? (body.proxyServers as string[]) : []);
                 setActionTargetsRunning(Number(body.actionTargetsRunning ?? (running ? 1 : 0)));
+                if (body.playerProperties) {
+                    setPlayerProps(prev => prev ?? (body.playerProperties as PlayerServerProperties));
+                }
                 setError(null);
             }
         } catch {
@@ -262,6 +285,66 @@ export default function PlayersTab({ info, running, onChanged }: {
             setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 1500);
         } catch {
             // Clipboard unavailable
+        }
+    };
+
+    const confirmPurgePlayer = (player: ManagedPlayer) => {
+        showConfirmDialog({
+            title: `Delete server data for ${player.name}?`,
+            message: `This removes ${player.name}'s stored server records (${info.kind === 'proxy' ? 'across linked backend servers' : `on ${info.name}`}): inventory, ender chest, spawn/location, stats, advancements, plugin playerdata, plus usercache, ops, whitelist, and ban entries. It does NOT delete their Minecraft account.`,
+            confirmText: 'Delete server data',
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy(true);
+                try {
+                    const res = await fetch('/api/server/players', {
+                        method: 'DELETE',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            uniqueId: info.uniqueId,
+                            player: player.name,
+                            uuid: player.uuid,
+                        }),
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    showNotification({
+                        type: res.ok ? 'success' : 'error',
+                        title: res.ok ? 'Player data deleted' : 'Delete failed',
+                        message: [body.message, ...(Array.isArray(body.details) ? body.details : [])].filter(Boolean).join('\n'),
+                    });
+                    if (res.ok) {
+                        onChanged();
+                        void loadPlayers();
+                    }
+                } finally {
+                    setBusy(false);
+                }
+            },
+        });
+    };
+
+    const savePlayerProperties = async () => {
+        if (!playerProps) return;
+        setSavingProps(true);
+        try {
+            const res = await fetch('/api/server/players', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ uniqueId: info.uniqueId, properties: playerProps }),
+            });
+            const body = await res.json().catch(() => ({}));
+            if (res.ok && body.properties) {
+                setPlayerProps(body.properties as PlayerServerProperties);
+            }
+            showNotification({
+                type: res.ok ? 'success' : 'error',
+                title: res.ok ? 'Player settings saved' : 'Save failed',
+                message: body.message ?? (res.ok ? 'Updated server.properties.' : 'Could not update server.properties.'),
+            });
+            if (res.ok) onChanged();
+        } finally {
+            setSavingProps(false);
         }
     };
 
@@ -458,7 +541,12 @@ export default function PlayersTab({ info, running, onChanged }: {
                                                     )}
                                                 </div>
                                                 <div className={styles.playerMetaLine}>
-                                                    <span>Last seen: {formatLastSeen(player.lastSeen)}</span>
+                                                    <span>
+                                                        Last on server: <strong>{player.online ? 'Online now' : formatLastSeen(player.lastServerLogin)}</strong>
+                                                    </span>
+                                                    <span>
+                                                        · Last on Minecraft: <strong>{formatLastSeen(player.lastMinecraftLogin)}</strong>
+                                                    </span>
                                                     {player.banReason && (
                                                         <span> · Ban reason: {player.banReason}</span>
                                                     )}
@@ -577,6 +665,15 @@ export default function PlayersTab({ info, running, onChanged }: {
                                                     </button>
                                                 </>
                                             )}
+                                            <button
+                                                type="button"
+                                                className={`${styles.btn} ${styles.small} ${styles.danger}`}
+                                                disabled={busy}
+                                                onClick={() => confirmPurgePlayer(player)}
+                                                title="Delete this player's inventory, stats, spawn, plugin data, and list entries from this server"
+                                            >
+                                                <FaTrashAlt aria-hidden="true" /> Delete data
+                                            </button>
                                         </div>
                                     </div>
 
@@ -664,6 +761,158 @@ export default function PlayersTab({ info, running, onChanged }: {
                     </div>
                 )}
             </div>
+
+            {info.kind !== 'proxy' && playerProps && (
+                <div className={styles.card}>
+                    <div className={styles.cardHeader}>
+                        <div>
+                            <h2><span className={styles.cardIcon}><FaShieldAlt aria-hidden="true" /></span> Player, OP &amp; Whitelist Settings</h2>
+                            <p className={styles.playersLead}>
+                                Edit player access rules stored in <span className={styles.mono}>server.properties</span>. Whitelist changes toggle live when the server is running; other properties apply on restart.
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            className={`${styles.btn} ${styles.primary}`}
+                            disabled={savingProps || busy}
+                            onClick={() => void savePlayerProperties()}
+                        >
+                            {savingProps ? 'Saving…' : 'Save settings'}
+                        </button>
+                    </div>
+
+                    <div className={styles.playerSettingsGrid}>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Enable whitelist</strong>
+                                <small>Only allow players listed in whitelist.json (<span className={styles.mono}>white-list</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.whiteList}
+                                onChange={e => setPlayerProps(p => p ? { ...p, whiteList: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Enforce whitelist</strong>
+                                <small>Kick non-whitelisted players immediately when reloaded (<span className={styles.mono}>enforce-whitelist</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.enforceWhitelist}
+                                onChange={e => setPlayerProps(p => p ? { ...p, enforceWhitelist: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Allow flight</strong>
+                                <small>Prevent Survival flight kick triggers (<span className={styles.mono}>allow-flight</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.allowFlight}
+                                onChange={e => setPlayerProps(p => p ? { ...p, allowFlight: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Enforce secure profile</strong>
+                                <small>Require Mojang-signed chat keys (<span className={styles.mono}>enforce-secure-profile</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.enforceSecureProfile}
+                                onChange={e => setPlayerProps(p => p ? { ...p, enforceSecureProfile: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Hide online players</strong>
+                                <small>Hide the player hover list in server pings (<span className={styles.mono}>hide-online-players</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.hideOnlinePlayers}
+                                onChange={e => setPlayerProps(p => p ? { ...p, hideOnlinePlayers: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Broadcast console to OPs</strong>
+                                <small>Show console commands to online operators (<span className={styles.mono}>broadcast-console-to-ops</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.broadcastConsoleToOps}
+                                onChange={e => setPlayerProps(p => p ? { ...p, broadcastConsoleToOps: e.target.checked } : p)}
+                            />
+                        </label>
+                        <label className={styles.playerToggleCard}>
+                            <span>
+                                <strong>Broadcast RCON to OPs</strong>
+                                <small>Notify online operators of RCON commands (<span className={styles.mono}>broadcast-rcon-to-ops</span>)</small>
+                            </span>
+                            <input
+                                type="checkbox"
+                                checked={playerProps.broadcastRconToOps}
+                                onChange={e => setPlayerProps(p => p ? { ...p, broadcastRconToOps: e.target.checked } : p)}
+                            />
+                        </label>
+                    </div>
+
+                    <div className={styles.playerSettingsGrid}>
+                        <label className={styles.field}>
+                            OP permission level (op-permission-level)
+                            <select
+                                className={styles.select}
+                                value={playerProps.opPermissionLevel}
+                                onChange={e => setPlayerProps(p => p ? { ...p, opPermissionLevel: Number(e.target.value) } : p)}
+                            >
+                                <option value={1}>1 — Bypass spawn protection</option>
+                                <option value={2}>2 — Cheat &amp; command blocks</option>
+                                <option value={3}>3 — Moderation (kick, ban, op)</option>
+                                <option value={4}>4 — Full admin (stop, save, etc.)</option>
+                            </select>
+                        </label>
+                        <label className={styles.field}>
+                            Function permission level (function-permission-level)
+                            <select
+                                className={styles.select}
+                                value={playerProps.functionPermissionLevel}
+                                onChange={e => setPlayerProps(p => p ? { ...p, functionPermissionLevel: Number(e.target.value) } : p)}
+                            >
+                                <option value={1}>1 — Moderator bypass only</option>
+                                <option value={2}>2 — Standard datapacks (default)</option>
+                                <option value={3}>3 — Multiplayer commands</option>
+                                <option value={4}>4 — Server control</option>
+                            </select>
+                        </label>
+                        <label className={styles.field}>
+                            Max players (max-players)
+                            <input
+                                className={styles.input}
+                                type="number"
+                                min={1}
+                                max={10000}
+                                value={playerProps.maxPlayers}
+                                onChange={e => setPlayerProps(p => p ? { ...p, maxPlayers: Math.max(1, Number(e.target.value) || 1) } : p)}
+                            />
+                        </label>
+                        <label className={styles.field}>
+                            Spawn protection radius (spawn-protection)
+                            <input
+                                className={styles.input}
+                                type="number"
+                                min={0}
+                                max={1000}
+                                value={playerProps.spawnProtection}
+                                onChange={e => setPlayerProps(p => p ? { ...p, spawnProtection: Math.max(0, Number(e.target.value) || 0) } : p)}
+                            />
+                        </label>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

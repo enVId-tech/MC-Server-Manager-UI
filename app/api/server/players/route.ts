@@ -10,8 +10,11 @@ import { getPlayers } from '@/lib/server/liveStats';
 import {
     executePlayerAction,
     getServerPlayersOverview,
+    purgePlayerData,
+    updatePlayerServerProperties,
     type PlayerActionRequest,
     type PlayerActionType,
+    type PlayerServerProperties,
 } from '@/lib/server/playerManager';
 
 const ALLOWED_ACTIONS = new Set<PlayerActionType>([
@@ -103,6 +106,69 @@ export async function POST(request: NextRequest) {
     } catch (error) {
         const message = error instanceof Error ? error.message : 'Failed to run player action.';
         const status = /turned off/i.test(message) ? 403 : /Invalid|required|running|only available|single-line/i.test(message) ? 400 : 500;
+        return NextResponse.json({ message }, { status });
+    }
+}
+
+/**
+ * PATCH /api/server/players
+ * Updates OP, whitelist, and player access server.properties settings from the Player Management tab.
+ */
+export async function PATCH(request: NextRequest) {
+    await dbConnect();
+    try {
+        const user: IUser | null = await verificationService.getUserFromToken(request);
+        if (!user) return NextResponse.json({ message: 'User not found.' }, { status: 404 });
+
+        const body = (await request.json().catch(() => ({}))) as {
+            uniqueId?: string;
+            properties?: Partial<PlayerServerProperties>;
+        };
+        if (!body.uniqueId) return NextResponse.json({ message: 'Server uniqueId is required.' }, { status: 400 });
+        if (!body.properties || typeof body.properties !== 'object') {
+            return NextResponse.json({ message: 'Properties payload is required.' }, { status: 400 });
+        }
+
+        const server = await Server.findOne({ ...ownerFilter(user), uniqueId: body.uniqueId });
+        if (!server) return NextResponse.json({ message: 'Server not found or access denied.' }, { status: 404 });
+
+        const result = await updatePlayerServerProperties(server, user, body.properties);
+        return NextResponse.json(result);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to update player settings.';
+        const status = /Proxies do not/i.test(message) ? 400 : 500;
+        return NextResponse.json({ message }, { status });
+    }
+}
+
+/**
+ * DELETE /api/server/players
+ * Removes a player's server records (world playerdata, stats, advancements, plugin playerdata, ops/whitelist/bans/usercache).
+ */
+export async function DELETE(request: NextRequest) {
+    await dbConnect();
+    try {
+        const user: IUser | null = await verificationService.getUserFromToken(request);
+        if (!user) return NextResponse.json({ message: 'User not found.' }, { status: 404 });
+
+        const body = (await request.json().catch(() => ({}))) as {
+            uniqueId?: string;
+            player?: string;
+            uuid?: string;
+        };
+        if (!body.uniqueId) return NextResponse.json({ message: 'Server uniqueId is required.' }, { status: 400 });
+        if (!body.player || typeof body.player !== 'string') {
+            return NextResponse.json({ message: 'Player name or UUID is required.' }, { status: 400 });
+        }
+
+        const server = await Server.findOne({ ...ownerFilter(user), uniqueId: body.uniqueId });
+        if (!server) return NextResponse.json({ message: 'Server not found or access denied.' }, { status: 404 });
+
+        const outcome = await purgePlayerData(server, user, { player: body.player, uuid: body.uuid });
+        return NextResponse.json(outcome);
+    } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to delete player data.';
+        const status = /Invalid/i.test(message) ? 400 : 500;
         return NextResponse.json({ message }, { status });
     }
 }

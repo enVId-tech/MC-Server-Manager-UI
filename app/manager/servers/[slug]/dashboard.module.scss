@@ -660,7 +660,8 @@ $coral-accent: #ef4444;
   color: $text-secondary;
 }
 
-.input {
+.input,
+.select {
   padding: 0.55rem 0.8rem;
   border: 1px solid $border-subtle;
   border-radius: 9px;
@@ -674,6 +675,21 @@ $coral-accent: #ef4444;
     outline: none;
     border-color: $sky-accent;
     box-shadow: 0 0 0 3px rgba($sky-accent, 0.2);
+  }
+}
+
+.select {
+  color-scheme: dark;
+  cursor: pointer;
+
+  option {
+    background-color: $surface-elevated;
+    color: $white;
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 }
 
@@ -1344,4 +1360,46 @@ $coral-accent: #ef4444;
   flex-wrap: wrap;
   gap: 0.45rem;
   flex: 1 1 280px;
+}
+
+.playerSettingsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.85rem;
+  margin-top: 0.75rem;
+}
+
+.playerToggleCard {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.72rem 0.9rem;
+  border: 1px solid $border-subtle;
+  border-radius: 10px;
+  background-color: $surface-inset;
+  cursor: pointer;
+
+  input[type='checkbox'] {
+    width: 17px;
+    height: 17px;
+    accent-color: $sky-accent;
+    cursor: pointer;
+    flex-shrink: 0;
+    margin-top: 0.15rem;
+  }
+
+  strong {
+    display: block;
+    font-size: 0.85rem;
+    color: $white;
+  }
+
+  small {
+    display: block;
+    font-size: 0.76rem;
+    color: $text-secondary;
+    margin-top: 0.15rem;
+    line-height: 1.35;
+  }
 }
