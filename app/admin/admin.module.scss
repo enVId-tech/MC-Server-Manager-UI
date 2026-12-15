@@ -647,3 +647,121 @@
     text-decoration: underline;
   }
 }
+
+.shareSyncBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding: 0.85rem 1.25rem;
+  border-bottom: 1px solid $border-color;
+  background-color: rgba($dark-bg, 0.35);
+}
+
+.shareSyncControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.2rem;
+}
+
+.checkLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  color: $text-primary;
+  cursor: pointer;
+
+  input[type='checkbox'] {
+    width: 16px;
+    height: 16px;
+    accent-color: $accent-blue;
+  }
+}
+
+.inlineField {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  color: $text-secondary;
+}
+
+.modalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background-color: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(4px);
+}
+
+.modalDialog {
+  width: 100%;
+  max-width: 560px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background-color: $dark-card;
+  border: 1px solid $border-color;
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.modalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 1rem 1.25rem;
+  border-bottom: 1px solid $border-color;
+
+  h3 {
+    margin: 0;
+    font-family: $heading-font;
+    font-size: 1rem;
+    color: $white;
+  }
+}
+
+.modalBody {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1.15rem 1.25rem;
+}
+
+.modalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  padding: 0.9rem 1.25rem;
+  border-top: 1px solid $border-color;
+}
+
+.versionRowHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.alertBox {
+  padding: 0.75rem 0.9rem;
+  border-radius: 9px;
+  font-size: 0.83rem;
+  line-height: 1.45;
+  border: 1px solid rgba($error-red, 0.45);
+  background-color: rgba($error-red, 0.12);
+  color: #fca5a5;
+
+  &.warn {
+    border-color: rgba($warning-yellow, 0.45);
+    background-color: rgba($warning-yellow, 0.1);
+    color: #fde68a;
+  }
+}

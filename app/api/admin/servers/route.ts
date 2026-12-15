@@ -9,6 +9,10 @@ import { deleteServer } from '@/lib/server/deleteServer';
 import { getContainerName } from '@/lib/server/containerNames';
 import { publicSubdomain } from '@/lib/server/subdomain';
 import { addonsOf, applyStagedAddons } from '@/lib/server/addons/manager';
+import { listOwnerChoices } from '@/lib/server/existingServers';
+import { applyServerRuntimeConfig } from '@/lib/server/serverRuntime';
+import { getServerFolderPath } from '@/lib/server/serverPaths';
+import { getShareSyncSettings, saveShareSyncSettings, sweepDeletedShareFolders } from '@/lib/server/shareSweep';
 
 // GET - Get all servers for admin management (admin only)
 function escapeRegExp(value: string): string {
@@ -162,6 +166,11 @@ export async function GET(request: NextRequest) {
             ])
         };
 
+        const [owners, shareSettings] = await Promise.all([
+            listOwnerChoices(),
+            getShareSyncSettings(),
+        ]);
+
         return NextResponse.json({
             success: true,
             servers: enrichedServers,
@@ -174,6 +183,8 @@ export async function GET(request: NextRequest) {
                 hasPrev: page > 1
             },
             stats,
+            owners,
+            shareSettings,
             message: 'Servers retrieved successfully'
         });
 
@@ -197,13 +208,40 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ message: 'Administrative privileges required.' }, { status: 403 });
         }
 
-        const { action, serverIds, newSettings } = await BodyParser.parseAuto(request);
+        const parsedBody = await BodyParser.parseAuto(request);
+        const { action, serverIds, newSettings } = parsedBody;
 
         if (!action) {
             return NextResponse.json({
                 success: false,
                 error: 'Action is required'
             }, { status: 400 });
+        }
+
+        if (action === 'share-settings') {
+            const updated = await saveShareSyncSettings({
+                shareSweepEnabled: parsedBody.shareSweepEnabled,
+                shareSourceOfTruth: parsedBody.shareSourceOfTruth,
+            });
+            return NextResponse.json({
+                success: true,
+                shareSettings: updated,
+                message: 'Share sweep settings updated.',
+            });
+        }
+
+        if (action === 'sweep-share') {
+            const sweep = await sweepDeletedShareFolders({ force: true });
+            const summaryMsg = sweep.skippedReason
+                ? sweep.skippedReason
+                : sweep.sourceOfTruth === 'share'
+                    ? `Swept ${sweep.checked} server folder(s): removed ${sweep.removedServers.length} deleted server(s).`
+                    : `Swept ${sweep.checked} server folder(s): restored ${sweep.restoredFolders.length} missing folder(s).`;
+            return NextResponse.json({
+                success: sweep.errors.length === 0,
+                sweep,
+                message: summaryMsg,
+            });
         }
 
         const results: Array<{
@@ -388,7 +426,7 @@ export async function POST(request: NextRequest) {
             }
 
         } else if (action === 'update-settings') {
-            // Update server settings
+            // Update server owner, runtime configuration (type/version/port), or metadata
             const serverId = serverIds?.[0];
             if (!serverId || !newSettings) {
                 return NextResponse.json({
@@ -406,26 +444,90 @@ export async function POST(request: NextRequest) {
                     }, { status: 404 });
                 }
 
-                // Update server configuration
+                const details: string[] = [];
                 const updateData: Record<string, unknown> = {};
-                
-                if (newSettings.serverName) {
-                    updateData.serverName = newSettings.serverName;
+
+                if (newSettings.serverName && newSettings.serverName.trim()) {
+                    updateData.serverName = newSettings.serverName.trim();
                 }
-                
+
+                if (newSettings.subdomainName && newSettings.subdomainName.trim()) {
+                    updateData.subdomainName = newSettings.subdomainName.trim();
+                }
+
+                const requestedOwner = typeof newSettings.ownerEmail === 'string' ? newSettings.ownerEmail.trim() : '';
+                if (requestedOwner && requestedOwner.toLowerCase() !== (server.email ?? '').toLowerCase()) {
+                    const targetUser = await User.findOne({ email: requestedOwner });
+                    if (!targetUser) {
+                        return NextResponse.json({
+                            success: false,
+                            error: `Owner "${requestedOwner}" was not found.`
+                        }, { status: 400 });
+                    }
+                    // Lock the existing folder path before switching owner so existing files stay bound to the right folder
+                    if (!server.folderPath) {
+                        updateData.folderPath = getServerFolderPath(server, server.email ?? '');
+                    }
+                    updateData.email = targetUser.email;
+                    details.push(`Switched owner from ${server.email} to ${targetUser.email}.`);
+                }
+
                 if (newSettings.serverConfig) {
                     updateData.serverConfig = { ...server.serverConfig, ...newSettings.serverConfig };
                 }
-                
-                if (newSettings.subdomainName) {
-                    updateData.subdomainName = newSettings.subdomainName;
+
+                if (Object.keys(updateData).length > 0) {
+                    await Server.updateOne({ uniqueId: serverId }, { $set: updateData });
                 }
 
-                await Server.updateOne({ uniqueId: serverId }, { $set: updateData });
+                const nextType = typeof newSettings.serverType === 'string' && newSettings.serverType.trim()
+                    ? newSettings.serverType.trim()
+                    : undefined;
+                const nextVersion = typeof newSettings.version === 'string' && newSettings.version.trim()
+                    ? newSettings.version.trim()
+                    : undefined;
+                const parsedPort = newSettings.port !== undefined && newSettings.port !== null && newSettings.port !== ''
+                    ? Number(newSettings.port)
+                    : undefined;
+
+                if (parsedPort !== undefined) {
+                    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+                        return NextResponse.json({
+                            success: false,
+                            error: 'Port must be a whole number between 1024 and 65535.'
+                        }, { status: 400 });
+                    }
+                    const conflict = await Server.findOne({ uniqueId: { $ne: serverId }, port: parsedPort });
+                    if (conflict) {
+                        return NextResponse.json({
+                            success: false,
+                            error: `Port ${parsedPort} is already in use by "${conflict.serverName}".`
+                        }, { status: 409 });
+                    }
+                }
+
+                const latestServer = (await Server.findOne({ uniqueId: serverId })) ?? server;
+                const needsRuntimeUpdate =
+                    (nextType && nextType.toLowerCase() !== String(latestServer.serverConfig?.serverType ?? '').toLowerCase())
+                    || (nextVersion && nextVersion !== String(latestServer.serverConfig?.version ?? ''))
+                    || (parsedPort !== undefined && parsedPort !== latestServer.port);
+
+                let restarted = false;
+                if (needsRuntimeUpdate) {
+                    const runtimeResult = await applyServerRuntimeConfig(
+                        latestServer,
+                        { serverType: nextType, version: nextVersion, port: parsedPort },
+                        { restartIfRunning: true }
+                    );
+                    details.push(...runtimeResult.details);
+                    restarted = runtimeResult.restarted;
+                }
 
                 return NextResponse.json({
                     success: true,
-                    message: 'Server settings updated successfully',
+                    message: details.length > 0 ? details[0] : 'Server settings updated successfully',
+                    details,
+                    restarted,
                     serverId
                 });
 
@@ -439,7 +541,7 @@ export async function POST(request: NextRequest) {
         } else {
             return NextResponse.json({
                 success: false,
-                error: 'Invalid action. Valid actions: bulk-start, bulk-stop, bulk-restart, bulk-delete, update-settings'
+                error: 'Invalid action. Valid actions: bulk-start, bulk-stop, bulk-restart, bulk-delete, update-settings, share-settings, sweep-share'
             }, { status: 400 });
         }
 
