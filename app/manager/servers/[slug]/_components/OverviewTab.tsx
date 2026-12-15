@@ -16,7 +16,7 @@ import {
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../dashboard.module.scss';
 import EducationJoin from './EducationJoin';
-import type { NetworkStatus, ServerInfo, ServerStats } from './types';
+import { formatMemoryAbbreviated, type NetworkStatus, type ServerInfo, type ServerStats } from './types';
 
 function percent(value: number, max: number): number {
     return max > 0 ? Math.min(100, Math.round((value / max) * 100)) : 0;
@@ -60,9 +60,13 @@ interface Props {
 }
 
 export default function OverviewTab({ info, stats, network, onOpenNetwork }: Props) {
-    const ramPercent = percent(stats.ramUsage, stats.maxRam);
+    const memoryLimited = stats.memoryLimited !== false && stats.maxRam > 0;
+    const hostTotalRam = stats.systemMemory && stats.systemMemory > 0 ? stats.systemMemory : stats.maxRam;
+    const ramDenominator = memoryLimited ? stats.maxRam : hostTotalRam;
+    const ramPercent = percent(stats.ramUsage, ramDenominator);
     const playersPercent = percent(stats.playersOnline, stats.maxPlayers);
-    const cpuPercent = Math.min(100, Math.max(0, stats.cpuUsage));
+    const cpuCores = Math.max(1, stats.cpuCores ?? 1);
+    const cpuNormalizedPercent = Math.min(100, Math.max(0, Math.round(stats.cpuUsage / cpuCores)));
     const first = network?.joinAddresses[0];
 
     return (
@@ -83,9 +87,17 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
                         <span className={styles.label}>Memory</span>
                         <span className={styles.cardIcon}><FaMemory aria-hidden="true" /></span>
                     </div>
-                    <span className={styles.value}>{ramPercent}%</span>
+                    <span className={styles.value}>
+                        {memoryLimited ? `${ramPercent}%` : formatMemoryAbbreviated(stats.ramUsage)}
+                    </span>
                     <div className={styles.meter}><span className={meterTone(ramPercent)} style={{ width: `${ramPercent}%` }} /></div>
-                    <span className={styles.note}>{stats.ramUsage} of {stats.maxRam} MB</span>
+                    <span className={styles.note}>
+                        {memoryLimited
+                            ? `${formatMemoryAbbreviated(stats.ramUsage)} of ${formatMemoryAbbreviated(stats.maxRam)}`
+                            : hostTotalRam > 0
+                                ? `No limit set · ${ramPercent}% of ${formatMemoryAbbreviated(hostTotalRam)} system RAM`
+                                : `${formatMemoryAbbreviated(stats.ramUsage)} used · no limit set`}
+                    </span>
                 </div>
 
                 <div className={styles.stat}>
@@ -94,8 +106,12 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
                         <span className={styles.cardIcon}><FaMicrochip aria-hidden="true" /></span>
                     </div>
                     <span className={styles.value}>{stats.cpuUsage}%</span>
-                    <div className={styles.meter}><span className={meterTone(cpuPercent)} style={{ width: `${cpuPercent}%` }} /></div>
-                    <span className={styles.note}>Container load</span>
+                    <div className={styles.meter}><span className={meterTone(cpuNormalizedPercent)} style={{ width: `${cpuNormalizedPercent}%` }} /></div>
+                    <span className={styles.note}>
+                        {cpuCores > 1
+                            ? `${cpuNormalizedPercent}% avg across ${cpuCores} cores (${stats.cpuUsage > 100 ? 'multi-core active' : `max ${cpuCores * 100}%`})`
+                            : 'Container load'}
+                    </span>
                 </div>
 
                 <div className={styles.stat}>

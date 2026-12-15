@@ -18,8 +18,11 @@ export interface PlayerCount {
 
 export interface UsageNumbers {
     cpuPercent: number;
+    cpuCores: number;
     memoryMB: number;
     memoryLimitMB: number;
+    memoryLimited: boolean;
+    systemMemoryMB: number;
     memoryPercent: number;
     networkRxMB: number;
     networkTxMB: number;
@@ -97,8 +100,10 @@ export function memoryUsed(stats: DockerStats): number {
 export function usageFromStats(current: DockerStats, previous: DockerStats | undefined, limitBytes: number): UsageNumbers {
     const used = memoryUsed(current);
     const reported = current.memory_stats?.limit ?? 0;
-    // A container without a limit reports the memory of the whole machine; the configured limit is what counts
-    const limit = limitBytes > 0 ? limitBytes : reported;
+    const memoryLimited = limitBytes > 0;
+    // A container without a Docker limit reports host system memory in stats.limit
+    const effectiveLimit = memoryLimited ? limitBytes : reported;
+    const cores = current.cpu_stats?.online_cpus || 1;
     let rx = 0;
     let tx = 0;
     for (const network of Object.values(current.networks ?? {})) {
@@ -106,11 +111,15 @@ export function usageFromStats(current: DockerStats, previous: DockerStats | und
         tx += network.tx_bytes ?? 0;
     }
     const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
+    const systemMemoryMB = mb(reported);
     return {
         cpuPercent: cpuPercent(current, previous),
+        cpuCores: cores,
         memoryMB: mb(used),
-        memoryLimitMB: mb(limit),
-        memoryPercent: limit > 0 ? Math.min(100, Math.round((used / limit) * 1000) / 10) : 0,
+        memoryLimitMB: memoryLimited ? mb(limitBytes) : systemMemoryMB,
+        memoryLimited,
+        systemMemoryMB,
+        memoryPercent: effectiveLimit > 0 ? Math.min(100, Math.round((used / effectiveLimit) * 1000) / 10) : 0,
         networkRxMB: Math.round((rx / 1024 / 1024) * 100) / 100,
         networkTxMB: Math.round((tx / 1024 / 1024) * 100) / 100,
     };

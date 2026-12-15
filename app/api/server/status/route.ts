@@ -63,12 +63,17 @@ export async function GET(request: NextRequest) {
             };
 
             if (includeResources) {
+                const configuredMemory = Number(server.serverConfig?.serverMemory) || 0;
+                const memoryLimited = configuredMemory > 0 && !server.imported;
                 return NextResponse.json({
                     ...baseResponse,
                     resources: {
                         cpuUsage: 0,
+                        cpuCores: 1,
                         memoryUsage: 0,
-                        memoryLimit: server.serverConfig?.serverMemory || 1024,
+                        memoryLimit: memoryLimited ? configuredMemory : 0,
+                        memoryLimited,
+                        systemMemory: 0,
                         memoryUsagePercent: 0,
                         playersOnline: 0,
                         maxPlayers: server.serverConfig?.maxPlayers || 20,
@@ -101,8 +106,11 @@ export async function GET(request: NextRequest) {
             status: string;
             resources?: {
                 cpuUsage: number;
+                cpuCores?: number;
                 memoryUsage: number;
                 memoryLimit: number;
+                memoryLimited?: boolean;
+                systemMemory?: number;
                 memoryUsagePercent: number;
                 playersOnline: number;
                 maxPlayers: number;
@@ -132,11 +140,16 @@ export async function GET(request: NextRequest) {
                 } else {
                     console.log(`⚠️ Resource summary is null for server ${server.uniqueId}`);
                 }
-                
+
+                const configuredMemory = Number(server.serverConfig?.serverMemory) || 0;
+                const memoryLimited = configuredMemory > 0 && !server.imported;
                 responseData.resources = resourceSummary || {
                     cpuUsage: 0,
+                    cpuCores: 1,
                     memoryUsage: 0,
-                    memoryLimit: server.serverConfig?.serverMemory || 1024,
+                    memoryLimit: memoryLimited ? configuredMemory : 0,
+                    memoryLimited,
+                    systemMemory: 0,
                     memoryUsagePercent: 0,
                     playersOnline: 0,
                     maxPlayers: server.serverConfig?.maxPlayers || 20,
@@ -147,10 +160,15 @@ export async function GET(request: NextRequest) {
                 };
             } catch (resourceError) {
                 console.error('Failed to get resource summary:', resourceError);
+                const configuredMemory = Number(server.serverConfig?.serverMemory) || 0;
+                const memoryLimited = configuredMemory > 0 && !server.imported;
                 responseData.resources = {
                     cpuUsage: 0,
+                    cpuCores: 1,
                     memoryUsage: 0,
-                    memoryLimit: server.serverConfig?.serverMemory || 1024,
+                    memoryLimit: memoryLimited ? configuredMemory : 0,
+                    memoryLimited,
+                    systemMemory: 0,
                     memoryUsagePercent: 0,
                     playersOnline: 0,
                     maxPlayers: server.serverConfig?.maxPlayers || 20,
@@ -161,11 +179,16 @@ export async function GET(request: NextRequest) {
                 };
             }
         } else if (includeResources) {
+            const configuredMemory = Number(server.serverConfig?.serverMemory) || 0;
+            const memoryLimited = configuredMemory > 0 && !server.imported;
             // Server is not online, but still provide static resource info
             responseData.resources = {
                 cpuUsage: 0,
+                cpuCores: 1,
                 memoryUsage: 0,
-                memoryLimit: server.serverConfig?.serverMemory || 1024,
+                memoryLimit: memoryLimited ? configuredMemory : 0,
+                memoryLimited,
+                systemMemory: 0,
                 memoryUsagePercent: 0,
                 playersOnline: 0,
                 maxPlayers: server.serverConfig?.maxPlayers || 20,

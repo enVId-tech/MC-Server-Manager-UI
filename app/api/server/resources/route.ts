@@ -45,11 +45,16 @@ export async function GET(request: NextRequest) {
         const resourceSummary = await resourceMonitor.getResourceSummary(server.uniqueId);
 
         if (!resourceSummary) {
-            return NextResponse.json({ 
+            const configuredMemory = Number(server.serverConfig?.serverMemory) || 0;
+            const memoryLimited = configuredMemory > 0 && !server.imported;
+            return NextResponse.json({
                 message: 'Failed to get resource statistics.',
                 cpuUsage: 0,
+                cpuCores: 1,
                 memoryUsage: 0,
-                memoryLimit: 1024,
+                memoryLimit: memoryLimited ? configuredMemory : 0,
+                memoryLimited,
+                systemMemory: 0,
                 memoryUsagePercent: 0,
                 playersOnline: 0,
                 maxPlayers: 20,

@@ -22,11 +22,21 @@ export interface ServerStats {
     maxPlayers: number;
     ramUsage: number;
     maxRam: number;
+    memoryLimited?: boolean;
+    systemMemory?: number;
     cpuUsage: number;
+    cpuCores?: number;
     networkRx: number;
     networkTx: number;
     recommendations: string[];
     error?: string;
+}
+
+export function formatMemoryAbbreviated(mb: number): string {
+    if (!Number.isFinite(mb) || mb <= 0) return '0 MB';
+    if (mb < 1024) return `${Math.round(mb)} MB`;
+    const gb = mb / 1024;
+    return `${gb >= 10 || Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) : gb.toFixed(1)} GB`;
 }
 
 export interface JoinAddress {

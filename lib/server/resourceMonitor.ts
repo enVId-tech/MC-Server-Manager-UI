@@ -7,8 +7,11 @@ import { getPlayers, getUsage } from '@/lib/server/liveStats';
 interface ResourceStats {
     containerId: string;
     cpuUsagePercent: number;
+    cpuCores: number;
     memoryUsageMB: number;
     memoryLimitMB: number;
+    memoryLimited: boolean;
+    systemMemoryMB: number;
     memoryUsagePercent: number;
     playersOnline: number;
     maxPlayers: number;
@@ -60,14 +63,27 @@ export class ResourceMonitor {
     /**
      * Get real-time resource statistics for a container
      */
-    async getResourceStats(containerId: string, environmentId: number, configuredMemoryMB = 0): Promise<ResourceStats | null> {
+    async getResourceStats(
+        containerId: string,
+        environmentId: number,
+        configuredMemoryMB = 0,
+        isImported = false
+    ): Promise<ResourceStats | null> {
         try {
-            // The limit that was set on the container; without one Docker reports the memory of the machine
+            // Check Docker HostConfig.Memory and itzg MEMORY/MAX_MEMORY env before assuming any limit exists
             let limitBytes = 0;
             try {
-                limitBytes = (await portainer.getContainerDetails(containerId, environmentId)).HostConfig?.Memory || 0;
+                const details = await portainer.getContainerDetails(containerId, environmentId);
+                limitBytes = details.HostConfig?.Memory || 0;
+                if (limitBytes <= 0 && details.Config?.Env) {
+                    const memEnv = details.Config.Env.find(entry => /^(?:MAX_MEMORY|MEMORY)=/i.test(entry));
+                    const envMb = memEnv ? parseMemoryMB(memEnv.split('=').slice(1).join('=')) : 0;
+                    if (envMb > 0) limitBytes = envMb * 1024 * 1024;
+                }
             } catch { /* the stats still tell something */ }
-            if (limitBytes <= 0 && configuredMemoryMB > 0) limitBytes = configuredMemoryMB * 1024 * 1024;
+            if (limitBytes <= 0 && !isImported && configuredMemoryMB > 0) {
+                limitBytes = configuredMemoryMB * 1024 * 1024;
+            }
 
             const [usage, players] = await Promise.all([
                 getUsage(containerId, environmentId, limitBytes),
@@ -78,8 +94,11 @@ export class ResourceMonitor {
             return {
                 containerId,
                 cpuUsagePercent: usage.cpuPercent,
+                cpuCores: usage.cpuCores,
                 memoryUsageMB: usage.memoryMB,
                 memoryLimitMB: usage.memoryLimitMB,
+                memoryLimited: usage.memoryLimited,
+                systemMemoryMB: usage.systemMemoryMB,
                 memoryUsagePercent: usage.memoryPercent,
                 playersOnline: players.online,
                 maxPlayers: players.max ?? 0,
@@ -270,8 +289,11 @@ export class ResourceMonitor {
      */
     async getResourceSummary(serverId: string): Promise<{
         cpuUsage: number;
+        cpuCores: number;
         memoryUsage: number;
         memoryLimit: number;
+        memoryLimited: boolean;
+        systemMemory: number;
         memoryUsagePercent: number;
         playersOnline: number;
         maxPlayers: number;
@@ -297,7 +319,7 @@ export class ResourceMonitor {
                 return null;
             }
 
-            const stats = await this.getResourceStats(container.Id, environmentId, parseMemoryMB(server.serverConfig?.serverMemory));
+            const stats = await this.getResourceStats(container.Id, environmentId, parseMemoryMB(server.serverConfig?.serverMemory), Boolean(server.imported));
             if (!stats) {
                 return null;
             }
@@ -306,26 +328,30 @@ export class ResourceMonitor {
 
             // Generate recommendations
             const recommendations = [];
-            if (stats.memoryUsagePercent > 90) {
+            if (stats.memoryLimited && stats.memoryUsagePercent > 90) {
                 recommendations.push("Memory usage is critically high. Consider upgrading server resources.");
-            } else if (stats.memoryUsagePercent > 80) {
+            } else if (stats.memoryLimited && stats.memoryUsagePercent > 80) {
                 recommendations.push("Memory usage is high. Monitor for performance issues.");
             }
 
-            if (stats.cpuUsagePercent > 90) {
-                recommendations.push("CPU usage is critically high. Server may experience lag.");
+            const perCoreCpu = stats.cpuUsagePercent / Math.max(1, stats.cpuCores);
+            if (perCoreCpu > 90) {
+                recommendations.push("CPU usage is critically high across cores. Server may experience lag.");
             }
 
             if (stats.playersOnline > stats.maxPlayers * 0.8) {
                 recommendations.push("Server is near player capacity. Consider increasing max players or server resources.");
             }
 
-            const isOptimal = stats.memoryUsagePercent < 80 && stats.cpuUsagePercent < 80;
+            const isOptimal = (!stats.memoryLimited || stats.memoryUsagePercent < 80) && perCoreCpu < 80;
 
             return {
                 cpuUsage: stats.cpuUsagePercent,
+                cpuCores: stats.cpuCores,
                 memoryUsage: stats.memoryUsageMB,
                 memoryLimit: stats.memoryLimitMB,
+                memoryLimited: stats.memoryLimited,
+                systemMemory: stats.systemMemoryMB,
                 memoryUsagePercent: stats.memoryUsagePercent,
                 playersOnline: stats.playersOnline,
                 maxPlayers: stats.maxPlayers,
@@ -339,8 +365,11 @@ export class ResourceMonitor {
             console.error(`❌ Failed to get resource summary for server ${serverId}:`, error);
             return {
                 cpuUsage: 0,
+                cpuCores: 1,
                 memoryUsage: 0,
                 memoryLimit: 0,
+                memoryLimited: false,
+                systemMemory: 0,
                 memoryUsagePercent: 0,
                 playersOnline: 0,
                 maxPlayers: 20,

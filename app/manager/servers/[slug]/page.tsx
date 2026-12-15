@@ -39,10 +39,10 @@ import NetworkTab from './_components/NetworkTab';
 import AdminTab from './_components/AdminTab';
 import AddonManager from '@/app/_components/AddonManager/AddonManager';
 import WorldUpload from '@/app/_components/WorldUpload/WorldUpload';
-import { postJson, type NetworkStatus, type ServerInfo, type ServerStats, type ServerStatus, type TabId } from './_components/types';
+import { formatMemoryAbbreviated, postJson, type NetworkStatus, type ServerInfo, type ServerStats, type ServerStatus, type TabId } from './_components/types';
 
 const EMPTY_STATS: ServerStats = {
-    status: 'loading', playersOnline: 0, maxPlayers: 0, ramUsage: 0, maxRam: 0, cpuUsage: 0, networkRx: 0, networkTx: 0, recommendations: [],
+    status: 'loading', playersOnline: 0, maxPlayers: 0, ramUsage: 0, maxRam: 0, memoryLimited: false, systemMemory: 0, cpuUsage: 0, cpuCores: 1, networkRx: 0, networkTx: 0, recommendations: [],
 };
 
 const STATUS_BADGE: Record<ServerStatus, { label: string; tone: string }> = {
@@ -126,7 +126,10 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
                 maxPlayers: resources.maxPlayers ?? 0,
                 ramUsage: resources.memoryUsage ?? 0,
                 maxRam: resources.memoryLimit ?? 0,
+                memoryLimited: resources.memoryLimited,
+                systemMemory: resources.systemMemory ?? 0,
                 cpuUsage: Math.round(resources.cpuUsage ?? 0),
+                cpuCores: resources.cpuCores ?? 1,
                 networkRx: resources.networkRx ?? 0,
                 networkTx: resources.networkTx ?? 0,
                 recommendations: resources.recommendations ?? [],
@@ -272,7 +275,11 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
 
     const badge = STATUS_BADGE[stats.status];
     const running = stats.status === 'online' || stats.status === 'starting' || stats.status === 'stopping' || stats.status === 'paused' || stats.status === 'unhealthy';
-    const ramPct = stats.maxRam > 0 ? Math.min(100, Math.round((stats.ramUsage / stats.maxRam) * 100)) : 0;
+    const ramLimited = stats.memoryLimited !== false && stats.maxRam > 0;
+    const ramHostTotal = stats.systemMemory && stats.systemMemory > 0 ? stats.systemMemory : stats.maxRam;
+    const ramDenom = ramLimited ? stats.maxRam : ramHostTotal;
+    const ramPct = ramDenom > 0 ? Math.min(100, Math.round((stats.ramUsage / ramDenom) * 100)) : 0;
+    const cpuCores = Math.max(1, stats.cpuCores ?? 1);
 
     return (
         <div className={styles.page}>
@@ -332,8 +339,16 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
                             <span className={styles.metaPill}>
                                 <FaUsers aria-hidden="true" /> <strong>{stats.playersOnline}/{stats.maxPlayers}</strong> players
                             </span>
-                            <span className={styles.metaPill}>
-                                <FaMicrochip aria-hidden="true" /> CPU <strong>{stats.cpuUsage}%</strong> · RAM <strong>{ramPct}%</strong>
+                            <span
+                                className={styles.metaPill}
+                                title={cpuCores > 1 ? `Multi-core CPU total across ${cpuCores} cores (100% = 1 core; max ${cpuCores * 100}%)` : undefined}
+                            >
+                                <FaMicrochip aria-hidden="true" /> CPU <strong>{stats.cpuUsage}%</strong>{cpuCores > 1 ? ` (${cpuCores}c)` : ''} · RAM{' '}
+                                <strong>
+                                    {ramLimited
+                                        ? `${ramPct}%`
+                                        : (ramHostTotal > 0 ? `${formatMemoryAbbreviated(stats.ramUsage)} (${ramPct}% host)` : formatMemoryAbbreviated(stats.ramUsage))}
+                                </strong>
                             </span>
                         </div>
                     </div>
@@ -417,7 +432,7 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
                             <WorldUpload uniqueId={info.uniqueId} version={info.version} running={running} />
                         </div>
                     )}
-                    {tab === 'settings' && !isProxy && <ServerSettings serverSlug={slug} />}
+                    {tab === 'settings' && !isProxy && <ServerSettings serverSlug={slug} uniqueId={info.uniqueId} onVersionChanged={() => void loadStats()} />}
                     {tab === 'network' && !isProxy && <NetworkTab info={info} network={network} onChanged={() => void loadNetwork()} />}
                     {tab === 'admin' && info.isAdmin && <AdminTab info={info} onChanged={() => void loadStats()} />}
                 </main>
