@@ -24,6 +24,8 @@ interface LoadedSettings {
     serverProperties: Record<string, string>;
     lockedEnv?: string[];
     lockedProperties?: string[];
+    missingInCompose?: string[];
+    composeSourceKind?: 'portainer' | 'storage' | 'fs' | null;
 }
 
 type SettingsTab = OptionTab | 'properties';
@@ -102,14 +104,14 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
         });
     }, [loaded]);
 
-    const save = async (apply: boolean) => {
+    const save = async (apply: boolean, recreateMissing = false) => {
         setSaving(true);
         setFeedback(null);
         try {
             const response = await fetch('/api/server/settings', {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ server: serverSlug, values, serverProperties: properties, apply }),
+                body: JSON.stringify({ server: serverSlug, values, serverProperties: properties, apply, recreateMissing }),
             });
             const data = await response.json();
             if (!response.ok) throw new Error(data.message || 'Failed to save settings.');
@@ -120,6 +122,10 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
                 text: `${data.message}${data.applyError ? ` (${data.applyError})` : ''}${rejected.length ? ` Ignored: ${rejected.join(', ')}.` : ''}`,
             });
             setDirty(false);
+            if (apply || recreateMissing) {
+                setReloadTick(prev => prev + 1);
+                onVersionChanged?.();
+            }
         } catch (error) {
             setFeedback({ kind: 'error', text: error instanceof Error ? error.message : 'Failed to save settings.' });
         } finally {
@@ -150,11 +156,22 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
                     <button type="button" className={styles.secondary} disabled={saving || !dirty} onClick={() => save(false)}>
                         Save
                     </button>
-                    <button type="button" className={styles.primary} disabled={saving || !dirty} onClick={() => save(true)}>
+                    <button type="button" className={styles.primary} disabled={saving || (!dirty && !(loaded.missingInCompose?.length))} onClick={() => save(true)}>
                         {saving ? 'Saving…' : 'Save and apply'}
                     </button>
                 </div>
             </div>
+
+            {loaded.missingInCompose && loaded.missingInCompose.length > 0 && (
+                <div className={`${styles.feedback} ${styles.info}`} role="note" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <span>
+                        Docker Compose is missing {loaded.missingInCompose.length} website setting{loaded.missingInCompose.length === 1 ? '' : 's'} ({loaded.missingInCompose.slice(0, 6).join(', ')}{loaded.missingInCompose.length > 6 ? ', …' : ''}). Existing Compose settings remain authoritative; click to recreate only the missing ones.
+                    </span>
+                    <button type="button" className={styles.secondary} disabled={saving} onClick={() => save(false, true)}>
+                        Recreate missing in Compose
+                    </button>
+                </div>
+            )}
 
             {loaded.lockedEnv && (
                 <div className={`${styles.feedback} ${styles.info}`} role="note">

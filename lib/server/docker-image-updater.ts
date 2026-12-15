@@ -483,10 +483,18 @@ export class DockerImageUpdater {
             const stack = stackCandidate ? await portainer.getStackByName(stackCandidate) : null;
 
             if (stack) {
-                const composeContent = !server.imported && server.kind !== 'proxy'
-                    ? (await import('./minecraft')).createMinecraftServerFromRecord(server, environmentId, server.email).generateDockerComposeYaml()
-                    : await portainer.getStackFileContent(stack.Id);
-                await portainer.updateStack(stack.Id, composeContent, environmentId, true);
+                const { applyMergedComposeToServer, syncServerFromCompose } = await import('@/lib/server/composeSync');
+                await syncServerFromCompose(server, { environmentId, force: true }).catch(() => null);
+                if (!server.imported && server.kind !== 'proxy') {
+                    await applyMergedComposeToServer(server, environmentId, {
+                        mode: 'recreate-missing',
+                        explicitImage: containerStatus.targetImage,
+                        pullImage: true,
+                    });
+                } else {
+                    const composeContent = await portainer.getStackFileContent(stack.Id);
+                    await portainer.updateStack(stack.Id, composeContent, environmentId, true);
+                }
                 if (server.kind !== 'proxy') {
                     await Server.updateOne({ _id: server._id }, { $unset: { startGuard: '' } });
                 }

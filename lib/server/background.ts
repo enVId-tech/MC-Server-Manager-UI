@@ -5,6 +5,9 @@ import { runAddonUpdates } from './addons/manager';
 import { finishPendingNetworkSetups } from './network/finishSetup';
 import { runScheduledBackups } from './backups/service';
 import { sweepDeletedShareFolders } from './shareSweep';
+import { syncServerFromCompose } from './composeSync';
+import Server from '@/lib/objects/Server';
+import dbConnect from '@/lib/db/dbConnect';
 
 const globalState = globalThis as unknown as { __mcsmJobs?: boolean };
 
@@ -28,10 +31,18 @@ export function startBackgroundJobs(): void {
             console.log('[share-sweep] Removed deleted share servers:', res.removedServers.map(s => s.serverName).join(', '));
         }
     }).catch(error => console.warn('[share-sweep]', error instanceof Error ? error.message : error));
+    const composeSync = () => void (async () => {
+        await dbConnect();
+        const allServers = await Server.find({});
+        for (const s of allServers) {
+            await syncServerFromCompose(s).catch(() => undefined);
+        }
+    })().catch(error => console.warn('[compose-sync]', error instanceof Error ? error.message : error));
 
     setInterval(guard, 60 * 1000).unref();
     setInterval(network, 60 * 1000).unref();
     setInterval(shareSweep, 5 * 60 * 1000).unref();
+    setInterval(composeSync, 5 * 60 * 1000).unref();
     setInterval(backups, 10 * 60 * 1000).unref();
     setInterval(adopt, 10 * 60 * 1000).unref();
     setInterval(update, 60 * 60 * 1000).unref();
@@ -40,6 +51,7 @@ export function startBackgroundJobs(): void {
     setTimeout(guard, 20 * 1000).unref();
     setTimeout(network, 30 * 1000).unref();
     setTimeout(shareSweep, 90 * 1000).unref();
+    setTimeout(composeSync, 60 * 1000).unref();
     setTimeout(update, 2 * 60 * 1000).unref();
     setTimeout(backups, 3 * 60 * 1000).unref();
     setTimeout(adopt, 45 * 1000).unref();

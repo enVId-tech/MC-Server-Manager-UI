@@ -8,6 +8,7 @@ import { getEnvironmentId } from '@/lib/server/network/service';
 import { defaultProxyImage } from '@/lib/server/network/proxyTemplates';
 import { updateProxy } from '@/lib/server/network/proxyManagement';
 import { getImageTag, getServerType } from '@/lib/data/itzg';
+import { applyMergedComposeToServer, syncServerFromCompose } from '@/lib/server/composeSync';
 
 export interface AutoUpdateResult {
     at: Date;
@@ -86,9 +87,14 @@ export async function runAutoUpdate(options: { force?: boolean } = {}): Promise<
                 if (record.kind === 'proxy') {
                     await updateProxy(record.uniqueId, { pullImage: true });
                 } else {
-                    const stack = await portainer.getStackByName(`minecraft-${record.uniqueId}`);
-                    if (!stack) throw new Error('its stack was not found');
-                    await portainer.updateStack(stack.Id, createMinecraftServerFromRecord(record, environmentId, record.email).generateDockerComposeYaml(), environmentId, true);
+                    await syncServerFromCompose(record, { environmentId, force: true }).catch(() => null);
+                    const updated = await applyMergedComposeToServer(record, environmentId, {
+                        mode: 'recreate-missing',
+                        explicitImage: image,
+                        pullImage: true,
+                        fallbackGenerateYaml: async () => createMinecraftServerFromRecord(record, environmentId, record.email).generateDockerComposeYaml(),
+                    });
+                    if (!updated.applied) throw new Error('its stack was not found');
                     await Server.updateOne({ _id: record._id }, { $unset: { startGuard: '' } });
                 }
                 result.updated.push(record.serverName);

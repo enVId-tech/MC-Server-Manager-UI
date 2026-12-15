@@ -5,6 +5,7 @@ import BodyParser from '@/lib/db/bodyParser';
 import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import { publicSubdomain } from '@/lib/server/subdomain';
+import { syncServerFromCompose } from '@/lib/server/composeSync';
 
 /** GET /api/server/info?server=...  what the dashboard needs to know about a server before it shows anything */
 export async function GET(request: NextRequest) {
@@ -13,8 +14,13 @@ export async function GET(request: NextRequest) {
     if (!user) return NextResponse.json({ message: 'User not found.' }, { status: 404 });
 
     const identifier = new URL(request.url).searchParams.get('server') ?? '';
-    const server = identifier ? await findServerForUser(user, identifier) : null;
+    let server = identifier ? await findServerForUser(user, identifier) : null;
     if (!server) return NextResponse.json({ message: 'Server not found or access denied.' }, { status: 404 });
+
+    const sync = await syncServerFromCompose(server).catch(() => null);
+    if (sync?.updatedFields.length) {
+        server = (await Server.findOne({ _id: server._id })) ?? server;
+    }
 
     const config = (server.serverConfig ?? {}) as unknown as Record<string, unknown>;
     const isProxy = server.kind === 'proxy';

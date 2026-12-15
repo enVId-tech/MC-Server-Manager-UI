@@ -8,6 +8,7 @@ import verificationService from '@/lib/server/verify';
 import portainer from '@/lib/server/portainer';
 import { createMinecraftServerFromRecord } from '@/lib/server/minecraft';
 import { getContainerName } from '@/lib/server/containerNames';
+import { applyMergedComposeToServer, buildDesiredWebsiteEnv, syncServerFromCompose } from '@/lib/server/composeSync';
 import {
     getRequiredJavaVersion,
     getServerType,
@@ -42,7 +43,13 @@ export async function GET(request: NextRequest) {
         const identifier = new URL(request.url).searchParams.get('server');
         const found = await findOwnedServer(request, identifier);
         if (found.error) return found.error;
-        const { user, server } = found;
+        const { user } = found;
+        let { server } = found;
+
+        const composeSync = await syncServerFromCompose(server, { force: true }).catch(() => null);
+        if (composeSync?.updatedFields.length) {
+            server = (await Server.findOne({ _id: server._id })) ?? server;
+        }
 
         const config = (server.serverConfig ?? {}) as Record<string, unknown>;
         const type = getServerType(config.serverType as string)?.id ?? 'vanilla';
@@ -71,6 +78,8 @@ export async function GET(request: NextRequest) {
             ...(lockedEnv.length > 0 ? { lockedEnv, lockedProperties } : {}),
             memory: { mb: Number(config.serverMemory) || null, mode: config.memoryMode ?? 'auto' },
             isAdmin: Boolean(user.isAdmin),
+            missingInCompose: composeSync?.missingInCompose ?? [],
+            composeSourceKind: composeSync?.sourceKind ?? null,
         });
     } catch (error) {
         console.error('Failed to read server settings:', error);
@@ -92,7 +101,18 @@ export async function PATCH(request: NextRequest) {
         const body = await request.json();
         const found = await findOwnedServer(request, typeof body?.server === 'string' ? body.server : null);
         if (found.error) return found.error;
-        const { user, server } = found;
+        const { user } = found;
+        let { server } = found;
+
+        // Refresh from Docker Compose first so untouched settings never stomp Compose truth
+        const composeSync = await syncServerFromCompose(server, { force: true }).catch(() => null);
+        if (composeSync?.updatedFields.length) {
+            server = (await Server.findOne({ _id: server._id })) ?? server;
+        }
+
+        const environments = await portainer.getEnvironments().catch(() => []);
+        const envIdForDiff = environments[0]?.Id ?? server.environmentId ?? 1;
+        const previousDesiredEnv = await buildDesiredWebsiteEnv(server, envIdForDiff).catch(() => ({} as Record<string, string>));
 
         const config = { ...((server.serverConfig ?? {}) as Record<string, unknown>) };
         const type = getServerType(config.serverType as string)?.id ?? 'vanilla';
@@ -160,29 +180,48 @@ export async function PATCH(request: NextRequest) {
         let applied = false;
         let applyError: string | undefined;
 
-        if (body.apply === true) {
+        if (body.apply === true || body.recreateMissing === true) {
             try {
-                const environments = await portainer.getEnvironments();
                 if (environments.length === 0) throw new Error('No container environment is available.');
                 const environmentId = environments[0].Id;
                 portainer.DefaultEnvironmentId = environmentId;
 
-                if (server.imported) {
-                    // The container of an imported server is defined elsewhere, so it is not rebuilt here: a restart
-                    // makes the server read the changed server.properties.
+                const nextDesiredEnv = await buildDesiredWebsiteEnv(server, environmentId).catch(() => ({} as Record<string, string>));
+                const explicitEnvKeys = new Set<string>();
+                const removedEnvKeys = new Set<string>();
+
+                if (body.apply === true) {
+                    for (const [k, v] of Object.entries(nextDesiredEnv)) {
+                        if (previousDesiredEnv[k] !== v) explicitEnvKeys.add(k);
+                    }
+                    for (const k of Object.keys(previousDesiredEnv)) {
+                        if (!(k in nextDesiredEnv)) {
+                            explicitEnvKeys.add(k);
+                            removedEnvKeys.add(k);
+                        }
+                    }
+                }
+
+                const mergeMode = body.recreateMissing === true && body.apply !== true ? 'recreate-missing' : 'apply-explicit';
+                const result = await applyMergedComposeToServer(server, environmentId, {
+                    mode: mergeMode,
+                    explicitEnvKeys,
+                    removedEnvKeys,
+                    pullImage: false,
+                    fallbackGenerateYaml: async () => createMinecraftServerFromRecord(server, environmentId, user.email).generateDockerComposeYaml(),
+                });
+
+                if (result.applied) {
+                    applied = true;
+                    await Server.updateOne({ _id: server._id }, { $unset: { startGuard: '' } });
+                } else if (server.imported) {
+                    // External standalone container with no compose file: restart so changed server.properties are picked up
                     const container = await portainer.getContainerByIdentifier(getContainerName(server), environmentId);
                     if (!container) throw new Error('The container of this server was not found.');
                     await portainer.restartContainer(container.Id, environmentId);
                     applied = true;
                 } else {
-                    const instance = createMinecraftServerFromRecord(server, environmentId, user.email);
-
-                    const stack = await portainer.getStackByName(`minecraft-${server.uniqueId}`);
-                    if (!stack) throw new Error('The container stack of this server was not found. Redeploy the server first.');
-
-                    await portainer.updateStack(stack.Id, instance.generateDockerComposeYaml(), environmentId, false);
-                    applied = true;
-                    await Server.updateOne({ _id: server._id }, { $unset: { startGuard: '' } });
+                    throw new Error('The container stack of this server was not found. Redeploy the server first.');
                 }
 
                 // Keep the proxy settings of the server in place after the change

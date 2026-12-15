@@ -9,6 +9,7 @@ import { createMinecraftServerFromRecord } from '@/lib/server/minecraft';
 import { getContainerName } from '@/lib/server/containerNames';
 import { computeMemoryMb, getPlatformSettings } from '@/lib/server/memory';
 import { applyServerRuntimeConfig } from '@/lib/server/serverRuntime';
+import { applyMergedComposeToServer, syncServerFromCompose } from '@/lib/server/composeSync';
 
 const VERSION_PATTERN = /^(LATEST|SNAPSHOT|\d{1,2}\.\d{1,2}(\.\d{1,2})?(-(pre|rc)\d+)?|\d{2}w\d{2}[a-z])$/i;
 
@@ -79,12 +80,16 @@ export async function POST(request: NextRequest) {
         portainer.DefaultEnvironmentId = environmentId;
 
         const { syncServerNetwork } = await import('@/lib/server/network/service');
+        await syncServerFromCompose(server, { environmentId, force: true }).catch(() => null);
         const synced = await syncServerNetwork(server, { environmentId });
         const fresh = (await Server.findOne({ _id: server._id })) ?? server;
 
-        const stack = await portainer.getStackByName(`minecraft-${fresh.uniqueId}`);
-        if (!stack) return NextResponse.json({ message: `The container stack of ${getContainerName(fresh)} was not found. Redeploy the server first.` }, { status: 404 });
-        await portainer.updateStack(stack.Id, createMinecraftServerFromRecord(fresh, environmentId, fresh.email).generateDockerComposeYaml(), environmentId, true);
+        const applied = await applyMergedComposeToServer(fresh, environmentId, {
+            mode: 'recreate-missing',
+            pullImage: true,
+            fallbackGenerateYaml: async () => createMinecraftServerFromRecord(fresh, environmentId, fresh.email).generateDockerComposeYaml(),
+        });
+        if (!applied.applied) return NextResponse.json({ message: `The container stack of ${getContainerName(fresh)} was not found. Redeploy the server first.` }, { status: 404 });
         await Server.updateOne({ _id: server._id }, { $unset: { startGuard: '' } });
 
         return NextResponse.json({

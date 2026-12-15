@@ -1,4 +1,3 @@
-import YAML from 'yaml';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import { getContainerName } from '@/lib/server/containerNames';
@@ -6,6 +5,7 @@ import { createMinecraftServerFromRecord } from '@/lib/server/minecraft';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import serverStorage from '@/lib/server/storage';
 import { syncServerNetwork } from '@/lib/server/network/service';
+import { applyMergedComposeToServer, syncServerFromCompose } from '@/lib/server/composeSync';
 import { getServerType, getImageTag } from '@/lib/data/itzg';
 
 export interface RuntimeConfigChange {
@@ -19,65 +19,6 @@ function upsertEnvList(env: string[], key: string, value: string): string[] {
     const filtered = env.filter(entry => !entry.startsWith(prefix));
     filtered.push(`${key}=${value}`);
     return filtered;
-}
-
-function updateComposeService(
-    composeRaw: string,
-    changes: { type?: string; version?: string; port?: number; oldPort?: number; image?: string }
-): string {
-    const doc = YAML.parse(composeRaw) as { services?: Record<string, Record<string, unknown>> } | null;
-    if (!doc?.services || typeof doc.services !== 'object') {
-        throw new Error('Could not parse container compose configuration.');
-    }
-
-    const serviceNames = Object.keys(doc.services);
-    if (serviceNames.length === 0) throw new Error('Compose file has no services.');
-    const service = doc.services[serviceNames[0]];
-
-    const setEnvKey = (k: string, val: string) => {
-        const rawEnv = service.environment;
-        if (Array.isArray(rawEnv)) {
-            service.environment = upsertEnvList(rawEnv.map(String), k, val);
-        } else if (rawEnv && typeof rawEnv === 'object') {
-            (rawEnv as Record<string, unknown>)[k] = val;
-        } else {
-            service.environment = { [k]: val };
-        }
-    };
-
-    if (changes.type) setEnvKey('TYPE', changes.type.toUpperCase());
-    if (changes.version) setEnvKey('VERSION', changes.version);
-    if (changes.image && typeof service.image === 'string' && service.image.includes('itzg/minecraft-server')) {
-        service.image = changes.image;
-    }
-
-    if (changes.port !== undefined) {
-        setEnvKey('SERVER_PORT', String(changes.port));
-        if (Array.isArray(service.ports)) {
-            const oldP = changes.oldPort ? String(changes.oldPort) : '';
-            const replaced = (service.ports as unknown[]).map(entry => {
-                if (typeof entry === 'string') {
-                    const match = /^(?:(\d+\.\d+\.\d+\.\d+):)?(\d+):(\d+)(\/\w+)?$/.exec(entry.trim());
-                    if (match && (!oldP || match[2] === oldP || match[3] === oldP || match[3] === '25565' || match[3] === '19132')) {
-                        const proto = match[4] ?? '';
-                        const hostPrefix = match[1] ? `${match[1]}:` : '';
-                        return `${hostPrefix}${changes.port}:${changes.port}${proto}`;
-                    }
-                    return entry;
-                }
-                if (entry && typeof entry === 'object') {
-                    const obj = entry as { published?: number | string; target?: number | string };
-                    if (!oldP || String(obj.published) === oldP || String(obj.target) === oldP || String(obj.target) === '25565') {
-                        return { ...obj, published: changes.port, target: changes.port };
-                    }
-                }
-                return entry;
-            });
-            service.ports = replaced;
-        }
-    }
-
-    return YAML.stringify(doc);
 }
 
 /** Updates `server-port=<port>` in `server.properties` on storage or inside container `/data`. */
@@ -197,18 +138,22 @@ export async function applyServerRuntimeConfig(
     changes: RuntimeConfigChange,
     options: { environmentId?: number; restartIfRunning?: boolean } = {}
 ): Promise<{ details: string[]; restarted: boolean }> {
-    const details: string[] = [];
-    const oldPort = Number(server.port) || 25565;
+    const environmentId = options.environmentId ?? await portainer.getValidEnvironmentId(server.environmentId ?? null);
+    await syncServerFromCompose(server, { environmentId, force: true }).catch(() => null);
+    const currentServer = (await Server.findOne({ _id: server._id })) ?? server;
 
-    const currentConfig = ((server.serverConfig ?? {}) as unknown as Record<string, unknown>);
+    const details: string[] = [];
+    const oldPort = Number(currentServer.port) || 25565;
+
+    const currentConfig = ((currentServer.serverConfig ?? {}) as unknown as Record<string, unknown>);
     const nextType = changes.serverType ? (getServerType(changes.serverType)?.id ?? changes.serverType.toLowerCase()) : String(currentConfig.serverType ?? 'vanilla');
     const nextVersion = changes.version?.trim() || String(currentConfig.version ?? 'LATEST');
     const nextPort = changes.port ?? oldPort;
 
     const portChanged = changes.port !== undefined && nextPort !== oldPort;
-    const runtimeChanged = portChanged
-        || (changes.version !== undefined && nextVersion !== currentConfig.version)
-        || (changes.serverType !== undefined && nextType !== currentConfig.serverType);
+    const typeChanged = changes.serverType !== undefined && nextType !== String(currentConfig.serverType ?? '').toLowerCase();
+    const versionChanged = changes.version !== undefined && nextVersion !== String(currentConfig.version ?? '');
+    const runtimeChanged = portChanged || versionChanged || typeChanged;
 
     const setUpdates: Record<string, unknown> = {};
     if (changes.serverType !== undefined) setUpdates['serverConfig.serverType'] = nextType;
@@ -220,11 +165,10 @@ export async function applyServerRuntimeConfig(
     }
 
     if (Object.keys(setUpdates).length > 0) {
-        await Server.updateOne({ _id: server._id }, { $set: setUpdates, $unset: { startGuard: '' } });
+        await Server.updateOne({ _id: currentServer._id }, { $set: setUpdates, $unset: { startGuard: '' } });
     }
 
-    const refreshed = (await Server.findOne({ _id: server._id })) ?? server;
-    const environmentId = options.environmentId ?? await portainer.getValidEnvironmentId(refreshed.environmentId ?? null);
+    const refreshed = (await Server.findOne({ _id: currentServer._id })) ?? currentServer;
     const containerName = getContainerName(refreshed);
     const existingContainer = await portainer.getContainerByIdentifier(containerName, environmentId).catch(() => null);
     const wasRunning = existingContainer?.State === 'running' || existingContainer?.State === 'restarting';
@@ -239,36 +183,33 @@ export async function applyServerRuntimeConfig(
     details.push(...networkSync.details);
     const syncedRecord = (await Server.findOne({ _id: refreshed._id })) ?? refreshed;
 
-    // Locate Portainer stack (`minecraft-<uniqueId>`, `<containerName>`, or `<serverName>`)
-    const stack = (await portainer.getStackByName(`minecraft-${syncedRecord.uniqueId}`).catch(() => null))
-        ?? (await portainer.getStackByName(containerName).catch(() => null))
-        ?? (await portainer.getStackByName(syncedRecord.serverName).catch(() => null));
+    const explicitEnvKeys = new Set<string>();
+    if (typeChanged) explicitEnvKeys.add('TYPE');
+    if (versionChanged) explicitEnvKeys.add('VERSION');
 
+    const typeDef = getServerType(nextType);
+    const nextImage = typeDef?.id === 'bedrock'
+        ? 'itzg/minecraft-bedrock-server:latest'
+        : `itzg/minecraft-server:${typeDef?.versionFromPack ? 'latest' : getImageTag(nextVersion)}`;
+
+    const isBedrock = /bedrock/i.test(nextType);
     let restarted = false;
 
-    if (stack && !syncedRecord.imported) {
-        const compose = createMinecraftServerFromRecord(syncedRecord, environmentId, syncedRecord.email).generateDockerComposeYaml();
-        await portainer.updateStack(stack.Id, compose, environmentId, true);
+    const composeResult = await applyMergedComposeToServer(syncedRecord, environmentId, {
+        mode: 'apply-explicit',
+        explicitEnvKeys,
+        ...(portChanged ? { explicitPort: { oldPort, newPort: nextPort, isBedrock } } : {}),
+        ...(versionChanged || typeChanged ? { explicitImage: nextImage } : {}),
+        pullImage: Boolean(versionChanged || typeChanged),
+        fallbackGenerateYaml: !syncedRecord.imported
+            ? async () => createMinecraftServerFromRecord(syncedRecord, environmentId, syncedRecord.email).generateDockerComposeYaml()
+            : undefined,
+    });
+
+    if (composeResult.applied) {
         restarted = true;
-        details.push('Updated server stack configuration.');
-    } else if (stack) {
-        const existingYaml = await portainer.getStackFileContent(stack.Id);
-        const typeDef = getServerType(nextType);
-        const nextImage = typeDef?.id === 'bedrock'
-            ? 'itzg/minecraft-bedrock-server:latest'
-            : `itzg/minecraft-server:${getImageTag(nextVersion)}`;
-        const patchedYaml = updateComposeService(existingYaml, {
-            type: changes.serverType ? nextType : undefined,
-            version: changes.version ? nextVersion : undefined,
-            port: portChanged ? nextPort : undefined,
-            oldPort,
-            image: changes.version ? nextImage : undefined,
-        });
-        await portainer.updateStack(stack.Id, patchedYaml, environmentId, Boolean(changes.version));
-        restarted = true;
-        details.push(`Updated Portainer stack "${stack.Name}".`);
+        details.push(`Updated Docker Compose (${composeResult.sourceKind}) while preserving custom Compose settings.`);
     } else if (existingContainer && runtimeChanged) {
-        const isBedrock = /bedrock/i.test(nextType);
         await recreateStandaloneContainer(existingContainer.Id, containerName, environmentId, {
             type: changes.serverType ? nextType : undefined,
             version: changes.version ? nextVersion : undefined,

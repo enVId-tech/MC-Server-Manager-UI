@@ -13,6 +13,7 @@ import { listOwnerChoices } from '@/lib/server/existingServers';
 import { applyServerRuntimeConfig } from '@/lib/server/serverRuntime';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { getShareSyncSettings, saveShareSyncSettings, sweepDeletedShareFolders } from '@/lib/server/shareSweep';
+import { syncServerFromCompose } from '@/lib/server/composeSync';
 
 // GET - Get all servers for admin management (admin only)
 function escapeRegExp(value: string): string {
@@ -109,6 +110,20 @@ export async function GET(request: NextRequest) {
             acc[user.email] = user;
             return acc;
         }, {} as Record<string, typeof users[0]>);
+
+        // Sync each visible server from its Docker Compose file (Compose is source of truth)
+        await Promise.all(
+            serversWithStatus.map(async (s) => {
+                const res = await syncServerFromCompose(s).catch(() => null);
+                if (res?.updatedFields.length) {
+                    const fresh = await Server.findOne({ _id: s._id });
+                    if (fresh) {
+                        s.serverConfig = fresh.serverConfig;
+                        s.port = fresh.port;
+                    }
+                }
+            })
+        );
 
         // Enrich servers with user data and container status
         const enrichedServers = await Promise.all(
