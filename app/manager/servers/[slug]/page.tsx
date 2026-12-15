@@ -130,6 +130,7 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
                 systemMemory: resources.systemMemory ?? 0,
                 cpuUsage: Math.round(resources.cpuUsage ?? 0),
                 cpuCores: resources.cpuCores ?? 1,
+                cpuBreakdown: resources.cpuBreakdown,
                 networkRx: resources.networkRx ?? 0,
                 networkTx: resources.networkTx ?? 0,
                 recommendations: resources.recommendations ?? [],

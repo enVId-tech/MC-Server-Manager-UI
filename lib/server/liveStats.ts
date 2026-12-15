@@ -16,9 +16,33 @@ export interface PlayerCount {
     source: 'ping' | 'rcon' | 'log' | 'none';
 }
 
+export interface CpuCoreUsage {
+    core: number;
+    percent: number;
+    activeThreads: number;
+}
+
+export interface CpuThreadUsage {
+    tid: number;
+    name: string;
+    core: number;
+    percent: number;
+}
+
+export interface CpuBreakdown {
+    cores: CpuCoreUsage[];
+    threads: CpuThreadUsage[];
+    totalThreads: number;
+    activeCoreCount: number;
+    pinnedCpus?: string;
+    cpuLimitCores?: number;
+    source: 'cgroup' | 'proc' | 'none';
+}
+
 export interface UsageNumbers {
     cpuPercent: number;
     cpuCores: number;
+    cpuBreakdown?: CpuBreakdown;
     memoryMB: number;
     memoryLimitMB: number;
     memoryLimited: boolean;
@@ -30,15 +54,22 @@ export interface UsageNumbers {
 
 interface DockerStats {
     memory_stats?: { usage?: number; limit?: number; stats?: Record<string, number> };
-    cpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number; online_cpus?: number };
-    precpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number };
+    cpu_stats?: { cpu_usage?: { total_usage?: number; percpu_usage?: number[] }; system_cpu_usage?: number; online_cpus?: number };
+    precpu_stats?: { cpu_usage?: { total_usage?: number; percpu_usage?: number[] }; system_cpu_usage?: number };
     networks?: Record<string, { rx_bytes?: number; tx_bytes?: number }>;
+}
+
+export interface CpuHostLimits {
+    pinnedCpus?: string;
+    nanoCpus?: number;
+    cpuQuota?: number;
+    cpuPeriod?: number;
 }
 
 /** The text of an exec without the 8 byte frames of Docker's stream, colour codes and control characters */
 export function cleanExecOutput(text: string): string {
     return text
-        .replace(/[\u0001\u0002]\u0000{6}[\s\S]/g, '')
+        .replace(/[\u0001\u0002]\u0000{3}[\s\S]{4}/g, '')
         .replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
         .replace(/§[0-9a-fk-or]/gi, '')
         .replace(/[\u0000-\u0008\u000b-\u001f]/g, '')
@@ -181,17 +212,223 @@ export function getPlayers(containerId: string, environmentId: number, options: 
     });
 }
 
+/** Computes per-logical-core CPU% from Docker cgroup v1 `percpu_usage` arrays when available. */
+export function perCorePercentFromDocker(current: DockerStats, previous: DockerStats | undefined): number[] | null {
+    const now = current.cpu_stats;
+    const before = previous?.cpu_stats ?? current.precpu_stats;
+    const nowPerCpu = now?.cpu_usage?.percpu_usage;
+    const prevPerCpu = before?.cpu_usage?.percpu_usage;
+    if (!Array.isArray(nowPerCpu) || !Array.isArray(prevPerCpu) || nowPerCpu.length === 0 || nowPerCpu.length !== prevPerCpu.length) {
+        return null;
+    }
+    const systemDelta = (now?.system_cpu_usage ?? 0) - (before?.system_cpu_usage ?? 0);
+    if (!(systemDelta > 0)) return null;
+    const perCoreSystem = systemDelta / nowPerCpu.length;
+    return nowPerCpu.map((val, idx) => {
+        const delta = Math.max(0, val - prevPerCpu[idx]);
+        return Math.min(100, Math.round((delta / perCoreSystem) * 1000) / 10);
+    });
+}
+
+const TRANSIENT_SAMPLER_THREADS = new Set(['sh', 'awk', 'grep', 'sed', 'cat', 'sleep']);
+
+export interface ParsedProcThreads {
+    coresCount: number;
+    totalThreads: number;
+    threads: CpuThreadUsage[];
+    perCoreMap: Map<number, { percent: number; activeThreads: number }>;
+}
+
+/**
+ * Parses two `/proc/stat` + `/proc/[pid]/task/[tid]/stat` snapshots (`S1`/`T1` and `S2`/`T2`)
+ * into per-thread CPU% and per-core utilization sums.
+ */
+export function parseProcThreadSamples(rawOutput: string): ParsedProcThreads | null {
+    if (!rawOutput || !rawOutput.trim()) return null;
+
+    let s1Total = 0;
+    let s2Total = 0;
+    let s1Cores = 0;
+    let s2Cores = 0;
+
+    const t1 = new Map<number, { ticks: number }>();
+    const t2 = new Map<number, { name: string; ticks: number; core: number }>();
+
+    for (const rawLine of rawOutput.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+
+        if (line.startsWith('S1 cpu ') || line.startsWith('S2 cpu ')) {
+            const parts = line.slice(3).trim().split(/\s+/);
+            let sum = 0;
+            for (let i = 1; i < parts.length; i++) {
+                const n = Number(parts[i]);
+                if (Number.isFinite(n)) sum += n;
+            }
+            if (line.startsWith('S1 ')) s1Total = sum;
+            else s2Total = sum;
+            continue;
+        }
+
+        if (/^S2 cpu\d+\s/.test(line)) {
+            s2Cores++;
+            continue;
+        }
+        if (/^S1 cpu\d+\s/.test(line)) {
+            s1Cores++;
+            continue;
+        }
+
+        if (line.startsWith('T1\t') || line.startsWith('T2\t')) {
+            const parts = line.split('\t');
+            if (parts.length < 6) continue;
+            const tid = Number(parts[1]);
+            const name = parts[2];
+            const utime = Number(parts[3]);
+            const stime = Number(parts[4]);
+            const core = Number(parts[5]);
+            if (!Number.isFinite(tid) || !Number.isFinite(utime) || !Number.isFinite(stime) || !Number.isFinite(core)) continue;
+            const ticks = utime + stime;
+            if (parts[0] === 'T1') {
+                t1.set(tid, { ticks });
+            } else {
+                t2.set(tid, { name, ticks, core });
+            }
+        }
+    }
+
+    const systemDelta = s2Total - s1Total;
+    if (!(systemDelta > 0) || t2.size === 0) return null;
+
+    const effectiveCores = Math.max(1, s2Cores || s1Cores);
+    const oneCoreJiffies = systemDelta / effectiveCores;
+    const threads: CpuThreadUsage[] = [];
+    const perCoreMap = new Map<number, { percent: number; activeThreads: number }>();
+    let persistentCount = 0;
+
+    for (const [tid, after] of t2.entries()) {
+        if (TRANSIENT_SAMPLER_THREADS.has(after.name)) continue;
+        persistentCount++;
+        const before = t1.get(tid);
+        if (!before) continue;
+        const dTicks = Math.max(0, after.ticks - before.ticks);
+        const pct = Math.round((dTicks / oneCoreJiffies) * 1000) / 10;
+        if (pct >= 0.1) {
+            threads.push({ tid, name: after.name, core: after.core, percent: Math.min(100, pct) });
+            const bucket = perCoreMap.get(after.core) ?? { percent: 0, activeThreads: 0 };
+            bucket.percent = Math.min(100, Math.round((bucket.percent + pct) * 10) / 10);
+            bucket.activeThreads += 1;
+            perCoreMap.set(after.core, bucket);
+        }
+    }
+
+    threads.sort((a, b) => b.percent - a.percent);
+    return {
+        coresCount: effectiveCores,
+        totalThreads: persistentCount || t2.size,
+        threads: threads.slice(0, 16),
+        perCoreMap,
+    };
+}
+
+/**
+ * Combines Docker cgroup `percpu_usage` (if present) and `/proc` thread samples into a complete
+ * per-core and per-thread breakdown for the UI.
+ */
+export function buildCpuBreakdown(params: {
+    totalCores: number;
+    dockerPerCpu: number[] | null;
+    proc: ParsedProcThreads | null;
+    limits?: CpuHostLimits;
+}): CpuBreakdown {
+    const coreCount = Math.max(
+        params.totalCores,
+        params.dockerPerCpu?.length ?? 0,
+        params.proc?.coresCount ?? 0,
+        1
+    );
+
+    const cores: CpuCoreUsage[] = [];
+    for (let i = 0; i < coreCount; i++) {
+        const procCore = params.proc?.perCoreMap.get(i);
+        const pct = params.dockerPerCpu
+            ? (params.dockerPerCpu[i] ?? 0)
+            : (procCore?.percent ?? 0);
+        cores.push({
+            core: i,
+            percent: Math.min(100, Math.round(pct * 10) / 10),
+            activeThreads: procCore?.activeThreads ?? 0,
+        });
+    }
+
+    const activeCoreCount = cores.filter(c => c.percent >= 0.5 || c.activeThreads > 0).length;
+    const cpuLimitCores = params.limits?.nanoCpus && params.limits.nanoCpus > 0
+        ? Math.round((params.limits.nanoCpus / 1e9) * 100) / 100
+        : (params.limits?.cpuQuota && params.limits.cpuQuota > 0 && params.limits?.cpuPeriod && params.limits.cpuPeriod > 0
+            ? Math.round((params.limits.cpuQuota / params.limits.cpuPeriod) * 100) / 100
+            : undefined);
+
+    return {
+        cores,
+        threads: params.proc?.threads ?? [],
+        totalThreads: params.proc?.totalThreads ?? 0,
+        activeCoreCount,
+        ...(params.limits?.pinnedCpus ? { pinnedCpus: params.limits.pinnedCpus } : {}),
+        ...(cpuLimitCores !== undefined ? { cpuLimitCores } : {}),
+        source: params.dockerPerCpu ? 'cgroup' : params.proc ? 'proc' : 'none',
+    };
+}
+
+const PROC_SAMPLE_CMD = [
+    "AWK_PROG='BEGIN{p=ARGV[1];ARGV[1]=\"\"} /^cpu/{print \"S\"p\" \"$0;next} {i1=index($0,\"(\");if(i1>0){i2=length($0);while(i2>i1&&substr($0,i2,1)!=\")\")i2--;n=split(substr($0,i2+2),f,\" \");if(n>=37)print \"T\"p\"\\t\"substr($0,1,i1-2)\"\\t\"substr($0,i1+1,i2-i1-1)\"\\t\"f[12]\"\\t\"f[13]\"\\t\"f[37]}}'",
+    "awk \"$AWK_PROG\" 1 /proc/stat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null",
+    "(sleep 0.25 2>/dev/null || sleep 1)",
+    "awk \"$AWK_PROG\" 2 /proc/stat /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null",
+].join('; ');
+
+async function getProcThreadBreakdown(containerId: string, environmentId: number): Promise<ParsedProcThreads | null> {
+    return cached(`cputhreads:${containerId}`, 4500, async () => {
+        try {
+            const res = await exec(containerId, environmentId, PROC_SAMPLE_CMD);
+            return parseProcThreadSamples(res.output);
+        } catch {
+            return null;
+        }
+    });
+}
+
 /** CPU, memory and traffic of a container. `limitBytes` is the memory limit that was set for it, 0 for none. */
-export function getUsage(containerId: string, environmentId: number, limitBytes: number): Promise<UsageNumbers | null> {
+export function getUsage(
+    containerId: string,
+    environmentId: number,
+    limitBytes: number,
+    cpuLimits?: CpuHostLimits
+): Promise<UsageNumbers | null> {
     return cached(`usage:${containerId}:${limitBytes}`, 2500, async () => {
-        const first = await portainer.getContainerStats(containerId, environmentId) as DockerStats | null;
+        const [first, proc] = await Promise.all([
+            portainer.getContainerStats(containerId, environmentId) as Promise<DockerStats | null>,
+            getProcThreadBreakdown(containerId, environmentId),
+        ]);
         if (!first) return null;
         // Some hosts leave the earlier sample empty; a second look a moment later gives the CPU something to compare
+        let current = first;
+        let previous: DockerStats | undefined;
         if (!(first.precpu_stats?.system_cpu_usage) || !(first.precpu_stats?.cpu_usage?.total_usage)) {
             await wait(700);
             const second = await portainer.getContainerStats(containerId, environmentId) as DockerStats | null;
-            if (second) return usageFromStats(second, first, limitBytes);
+            if (second) {
+                previous = first;
+                current = second;
+            }
         }
-        return usageFromStats(first, undefined, limitBytes);
+        const usage = usageFromStats(current, previous, limitBytes);
+        const dockerPerCpu = perCorePercentFromDocker(current, previous);
+        usage.cpuBreakdown = buildCpuBreakdown({
+            totalCores: usage.cpuCores,
+            dockerPerCpu,
+            proc,
+            limits: cpuLimits,
+        });
+        return usage;
     });
 }

@@ -16,6 +16,29 @@ export interface ServerInfo {
 
 export type ServerStatus = 'online' | 'offline' | 'starting' | 'stopping' | 'crashed' | 'paused' | 'unhealthy' | 'loading';
 
+export interface CpuCoreUsage {
+    core: number;
+    percent: number;
+    activeThreads: number;
+}
+
+export interface CpuThreadUsage {
+    tid: number;
+    name: string;
+    core: number;
+    percent: number;
+}
+
+export interface CpuBreakdown {
+    cores: CpuCoreUsage[];
+    threads: CpuThreadUsage[];
+    totalThreads: number;
+    activeCoreCount: number;
+    pinnedCpus?: string;
+    cpuLimitCores?: number;
+    source: 'cgroup' | 'proc' | 'none';
+}
+
 export interface ServerStats {
     status: ServerStatus;
     playersOnline: number;
@@ -26,6 +49,7 @@ export interface ServerStats {
     systemMemory?: number;
     cpuUsage: number;
     cpuCores?: number;
+    cpuBreakdown?: CpuBreakdown;
     networkRx: number;
     networkTx: number;
     recommendations: string[];

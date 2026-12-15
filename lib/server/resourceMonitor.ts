@@ -2,12 +2,13 @@ import portainer from './portainer';
 import Server from '@/lib/objects/Server';
 import dbConnect from '@/lib/db/dbConnect';
 import { getContainerName } from '@/lib/server/containerNames';
-import { getPlayers, getUsage } from '@/lib/server/liveStats';
+import { getPlayers, getUsage, type CpuBreakdown, type CpuHostLimits } from '@/lib/server/liveStats';
 
 interface ResourceStats {
     containerId: string;
     cpuUsagePercent: number;
     cpuCores: number;
+    cpuBreakdown?: CpuBreakdown;
     memoryUsageMB: number;
     memoryLimitMB: number;
     memoryLimited: boolean;
@@ -72,9 +73,19 @@ export class ResourceMonitor {
         try {
             // Check Docker HostConfig.Memory and itzg MEMORY/MAX_MEMORY env before assuming any limit exists
             let limitBytes = 0;
+            let cpuLimits: CpuHostLimits | undefined;
             try {
                 const details = await portainer.getContainerDetails(containerId, environmentId);
                 limitBytes = details.HostConfig?.Memory || 0;
+                const hc = details.HostConfig as { CpusetCpus?: string; NanoCpus?: number; CpuQuota?: number; CpuPeriod?: number } | undefined;
+                if (hc) {
+                    cpuLimits = {
+                        pinnedCpus: hc.CpusetCpus?.trim() || undefined,
+                        nanoCpus: hc.NanoCpus || undefined,
+                        cpuQuota: hc.CpuQuota || undefined,
+                        cpuPeriod: hc.CpuPeriod || undefined,
+                    };
+                }
                 if (limitBytes <= 0 && details.Config?.Env) {
                     const memEnv = details.Config.Env.find(entry => /^(?:MAX_MEMORY|MEMORY)=/i.test(entry));
                     const envMb = memEnv ? parseMemoryMB(memEnv.split('=').slice(1).join('=')) : 0;
@@ -86,7 +97,7 @@ export class ResourceMonitor {
             }
 
             const [usage, players] = await Promise.all([
-                getUsage(containerId, environmentId, limitBytes),
+                getUsage(containerId, environmentId, limitBytes, cpuLimits),
                 getPlayers(containerId, environmentId),
             ]);
             if (!usage) return null;
@@ -95,6 +106,7 @@ export class ResourceMonitor {
                 containerId,
                 cpuUsagePercent: usage.cpuPercent,
                 cpuCores: usage.cpuCores,
+                cpuBreakdown: usage.cpuBreakdown,
                 memoryUsageMB: usage.memoryMB,
                 memoryLimitMB: usage.memoryLimitMB,
                 memoryLimited: usage.memoryLimited,
@@ -290,6 +302,7 @@ export class ResourceMonitor {
     async getResourceSummary(serverId: string): Promise<{
         cpuUsage: number;
         cpuCores: number;
+        cpuBreakdown?: CpuBreakdown;
         memoryUsage: number;
         memoryLimit: number;
         memoryLimited: boolean;
@@ -348,6 +361,7 @@ export class ResourceMonitor {
             return {
                 cpuUsage: stats.cpuUsagePercent,
                 cpuCores: stats.cpuCores,
+                cpuBreakdown: stats.cpuBreakdown,
                 memoryUsage: stats.memoryUsageMB,
                 memoryLimit: stats.memoryLimitMB,
                 memoryLimited: stats.memoryLimited,

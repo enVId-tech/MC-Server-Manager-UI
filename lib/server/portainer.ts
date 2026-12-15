@@ -1443,9 +1443,9 @@ export class PortainerApiClient {
      * @returns Promise resolving to container statistics
      */
     async getContainerStats(containerId: string, environmentId: number | null = this.defaultEnvironmentId): Promise<{
-        memory_stats: { usage: number; limit: number };
-        cpu_stats: { cpu_usage: { total_usage: number }; system_cpu_usage: number; online_cpus?: number };
-        precpu_stats: { cpu_usage: { total_usage: number }; system_cpu_usage: number };
+        memory_stats: { usage: number; limit: number; stats?: Record<string, number> };
+        cpu_stats: { cpu_usage: { total_usage: number; percpu_usage?: number[] }; system_cpu_usage: number; online_cpus?: number };
+        precpu_stats: { cpu_usage: { total_usage: number; percpu_usage?: number[] }; system_cpu_usage: number };
         networks: Record<string, { rx_bytes: number; tx_bytes: number }>;
     } | null> {
         if (environmentId === null) {

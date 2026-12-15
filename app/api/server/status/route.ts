@@ -107,6 +107,7 @@ export async function GET(request: NextRequest) {
             resources?: {
                 cpuUsage: number;
                 cpuCores?: number;
+                cpuBreakdown?: unknown;
                 memoryUsage: number;
                 memoryLimit: number;
                 memoryLimited?: boolean;

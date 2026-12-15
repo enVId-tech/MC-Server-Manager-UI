@@ -60,6 +60,7 @@ interface Props {
 }
 
 export default function OverviewTab({ info, stats, network, onOpenNetwork }: Props) {
+    const [showAllCores, setShowAllCores] = useState(false);
     const memoryLimited = stats.memoryLimited !== false && stats.maxRam > 0;
     const hostTotalRam = stats.systemMemory && stats.systemMemory > 0 ? stats.systemMemory : stats.maxRam;
     const ramDenominator = memoryLimited ? stats.maxRam : hostTotalRam;
@@ -67,6 +68,13 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
     const playersPercent = percent(stats.playersOnline, stats.maxPlayers);
     const cpuCores = Math.max(1, stats.cpuCores ?? 1);
     const cpuNormalizedPercent = Math.min(100, Math.max(0, Math.round(stats.cpuUsage / cpuCores)));
+    const breakdown = stats.cpuBreakdown;
+    const activeCores = breakdown ? breakdown.cores.filter(c => c.percent >= 0.5 || c.activeThreads > 0) : [];
+    const displayedCores = breakdown
+        ? (showAllCores || breakdown.cores.length <= 8
+            ? breakdown.cores
+            : (activeCores.length > 0 ? activeCores : breakdown.cores.slice(0, 8)))
+        : [];
     const first = network?.joinAddresses[0];
 
     return (
@@ -109,7 +117,7 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
                     <div className={styles.meter}><span className={meterTone(cpuNormalizedPercent)} style={{ width: `${cpuNormalizedPercent}%` }} /></div>
                     <span className={styles.note}>
                         {cpuCores > 1
-                            ? `${cpuNormalizedPercent}% avg across ${cpuCores} cores (${stats.cpuUsage > 100 ? 'multi-core active' : `max ${cpuCores * 100}%`})`
+                            ? `${breakdown && breakdown.activeCoreCount > 0 ? `${breakdown.activeCoreCount}/${cpuCores} cores active · ` : ''}${cpuNormalizedPercent}% avg (max ${cpuCores * 100}%)${breakdown?.pinnedCpus ? ` · pinned ${breakdown.pinnedCpus}` : ''}`
                             : 'Container load'}
                     </span>
                 </div>
@@ -123,6 +131,88 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
                     <span className={styles.note}>received / sent</span>
                 </div>
             </div>
+
+            {stats.status === 'online' && breakdown && (breakdown.cores.length > 0 || breakdown.threads.length > 0) && (
+                <section className={styles.card} style={{ marginTop: '1rem' }}>
+                    <div className={styles.cardHeader}>
+                        <h2>
+                            <span className={styles.cardIcon}><FaMicrochip aria-hidden="true" /></span>
+                            CPU cores &amp; threads
+                        </h2>
+                        <div className={styles.cpuHeaderMeta}>
+                            <span className={styles.badge}>
+                                {breakdown.activeCoreCount} / {cpuCores} cores active
+                                {breakdown.totalThreads > 0 ? ` · ${breakdown.totalThreads} threads` : ''}
+                            </span>
+                            {breakdown.cpuLimitCores !== undefined && (
+                                <span className={styles.badge}>limit {breakdown.cpuLimitCores} vCPU</span>
+                            )}
+                            {breakdown.pinnedCpus && (
+                                <span className={styles.badge}>pinned {breakdown.pinnedCpus}</span>
+                            )}
+                            {breakdown.cores.length > 8 && (
+                                <button
+                                    type="button"
+                                    className={`${styles.btn} ${styles.small}`}
+                                    onClick={() => setShowAllCores(prev => !prev)}
+                                >
+                                    {showAllCores ? 'Active cores only' : `Show all ${breakdown.cores.length} cores`}
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className={styles.cpuBreakdownGrid}>
+                        <div>
+                            <div className={styles.cpuSubheading}>Logical cores / hardware threads</div>
+                            {displayedCores.length > 0 ? (
+                                <div className={styles.coreGrid}>
+                                    {displayedCores.map(item => (
+                                        <div key={item.core} className={styles.coreCell}>
+                                            <div className={styles.coreTop}>
+                                                <span className={styles.mono}>Core {item.core}</span>
+                                                <span className={styles.coreVal}>
+                                                    {item.percent.toFixed(item.percent >= 10 ? 0 : 1)}%
+                                                    {item.activeThreads > 0 ? ` · ${item.activeThreads}t` : ''}
+                                                </span>
+                                            </div>
+                                            <div className={styles.meter}>
+                                                <span className={meterTone(item.percent)} style={{ width: `${Math.min(100, item.percent)}%` }} />
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : (
+                                <p className={styles.muted}>No per-core activity recorded in the last sample.</p>
+                            )}
+                        </div>
+
+                        <div>
+                            <div className={styles.cpuSubheading}>Active server threads</div>
+                            {breakdown.threads.length > 0 ? (
+                                <div className={styles.threadList}>
+                                    {breakdown.threads.slice(0, 10).map(thread => (
+                                        <div key={thread.tid} className={styles.threadRow}>
+                                            <div className={styles.threadInfo}>
+                                                <span className={styles.threadName} title={`${thread.name} (TID ${thread.tid})`}>{thread.name}</span>
+                                                <span className={styles.threadMeta}>Core {thread.core}</span>
+                                            </div>
+                                            <div className={styles.threadMeterWrap}>
+                                                <div className={styles.meter}>
+                                                    <span className={meterTone(thread.percent)} style={{ width: `${Math.min(100, thread.percent)}%` }} />
+                                                </div>
+                                                <span className={styles.threadPct}>{thread.percent.toFixed(1)}%</span>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : (
+                                <p className={styles.muted}>Server thread sampler unavailable or idle.</p>
+                            )}
+                        </div>
+                    </div>
+                </section>
+            )}
 
             <div className={`${styles.grid} ${styles.cols2}`} style={{ marginTop: '1rem' }}>
                 <section className={styles.card}>
