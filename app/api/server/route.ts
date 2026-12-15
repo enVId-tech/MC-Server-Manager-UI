@@ -9,6 +9,8 @@ import { getContainerName } from '@/lib/server/containerNames';
 import { statusFromContainer, type LiveStatus } from '@/lib/server/containerStatus';
 import type { PortainerContainer } from '@/lib/server/portainer';
 import { getPlayers } from '@/lib/server/liveStats';
+import { syncServerFromCompose } from '@/lib/server/composeSync';
+import { resolveServerDisplayVersion } from '@/lib/server/resolvedVersion';
 
 /** Route to fetch server configuration for the authenticated user.
   * @param request - The incoming request object.
@@ -57,7 +59,7 @@ export async function GET(request: NextRequest) {
             const status = liveStatus(server);
             return status === 'online' || status === 'unhealthy';
         });
-        const live = new Map<string, { online: number; max: number | null }>();
+        const live = new Map<string, { online: number; max: number | null; version?: string }>();
         const queue = [...online];
         const worker = async () => {
             for (let server = queue.shift(); server; server = queue.shift()) {
@@ -69,24 +71,50 @@ export async function GET(request: NextRequest) {
                         getPlayers(container.Id, environmentId),
                         new Promise<null>(resolve => setTimeout(() => resolve(null), 8000)),
                     ]);
-                    if (count) live.set(server.uniqueId, { online: count.online, max: count.max });
+                    if (count) live.set(server.uniqueId, { online: count.online, max: count.max, version: count.version });
                 } catch { /* shown as 0 */ }
             }
         };
         await Promise.all(Array.from({ length: Math.min(4, online.length) }, worker));
 
-        // Format the server data
-        const serverData = servers.map(server => ({
-            id: server.uniqueId,
-            serverName: server.serverName,
-            isOnline: liveStatus(server),
-            subdomainName: publicSubdomain(server.subdomainName),
-            serverType: server.serverConfig?.serverType || "unknown",
-            // Nobody is on a server that is not running; a running one is asked
-            players: live.get(server.uniqueId)?.online ?? 0,
-            maxPlayers: live.get(server.uniqueId)?.max || server.serverConfig?.maxPlayers || 0,
-            version: server.serverConfig?.version || "unknown",
+        // Resolve actual Minecraft versions (e.g. for servers configured as LATEST/SNAPSHOT) & light 10s-cached compose sync
+        const displayVersions = new Map<string, { version: string; configuredVersion: string }>();
+        await Promise.all(servers.map(async (server) => {
+            const sync = await Promise.race([
+                syncServerFromCompose(server).catch(() => null),
+                new Promise<null>(resolve => setTimeout(() => resolve(null), 1500)),
+            ]);
+            const target = sync?.updatedFields.length
+                ? ((await Server.findOne({ _id: server._id })) ?? server)
+                : server;
+            const resolved = await Promise.race([
+                resolveServerDisplayVersion(target, { liveVersion: live.get(server.uniqueId)?.version }),
+                new Promise<{ version: string; configuredVersion: string }>(resolve => setTimeout(() => resolve({
+                    version: String(target.serverConfig?.version ?? 'LATEST'),
+                    configuredVersion: String(target.serverConfig?.version ?? 'LATEST'),
+                }), 2500)),
+            ]);
+            displayVersions.set(server.uniqueId, resolved);
+            server.serverConfig = target.serverConfig;
         }));
+
+        // Format the server data
+        const serverData = servers.map(server => {
+            const ver = displayVersions.get(server.uniqueId);
+            const configured = ver?.configuredVersion ?? String(server.serverConfig?.version || 'unknown');
+            return {
+                id: server.uniqueId,
+                serverName: server.serverName,
+                isOnline: liveStatus(server),
+                subdomainName: publicSubdomain(server.subdomainName),
+                serverType: server.serverConfig?.serverType || "unknown",
+                // Nobody is on a server that is not running; a running one is asked
+                players: live.get(server.uniqueId)?.online ?? 0,
+                maxPlayers: live.get(server.uniqueId)?.max || server.serverConfig?.maxPlayers || 0,
+                version: ver?.version || configured,
+                configuredVersion: configured,
+            };
+        });
 
         return NextResponse.json({ servers: serverData }, { status: 200 });
     } catch (error) {

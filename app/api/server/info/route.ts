@@ -6,6 +6,7 @@ import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import { publicSubdomain } from '@/lib/server/subdomain';
 import { syncServerFromCompose } from '@/lib/server/composeSync';
+import { resolveServerDisplayVersion } from '@/lib/server/resolvedVersion';
 
 /** GET /api/server/info?server=...  what the dashboard needs to know about a server before it shows anything */
 export async function GET(request: NextRequest) {
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
 
     const config = (server.serverConfig ?? {}) as unknown as Record<string, unknown>;
     const isProxy = server.kind === 'proxy';
+    const resolvedVersion = isProxy ? null : await resolveServerDisplayVersion(server).catch(() => null);
     return NextResponse.json({
         uniqueId: server.uniqueId,
         name: server.serverName,
@@ -33,7 +35,8 @@ export async function GET(request: NextRequest) {
         isAdmin: Boolean(user.isAdmin),
         kind: isProxy ? 'proxy' : 'server',
         serverType: isProxy ? server.proxy?.type : config.serverType,
-        version: isProxy ? undefined : config.version,
+        version: isProxy ? undefined : (resolvedVersion?.version ?? config.version),
+        configuredVersion: isProxy ? undefined : (resolvedVersion?.configuredVersion ?? config.version),
         port: server.port,
         imported: Boolean(server.imported),
         startGuard: server.startGuard ? {

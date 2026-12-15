@@ -8,6 +8,7 @@ export interface ServerInfo {
     kind: 'server' | 'proxy';
     serverType?: string;
     version?: string;
+    configuredVersion?: string;
     port: number;
     imported: boolean;
     startGuard?: { stoppedAt: string; failures: number; exitCode?: number; lastLog?: string };

@@ -79,7 +79,8 @@ export default function AdminTab({ info, onChanged }: { info: ServerInfo; onChan
             <VersionSelectorCard
                 uniqueId={info.uniqueId}
                 serverType={info.serverType}
-                currentVersion={info.version}
+                currentVersion={info.configuredVersion ?? info.version}
+                resolvedVersion={info.version}
                 onChanged={onChanged}
             />
         </div>

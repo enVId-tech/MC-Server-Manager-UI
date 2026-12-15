@@ -9,9 +9,14 @@ import {
 import {
     buildCpuBreakdown,
     cleanExecOutput,
+    parsePing,
     parseProcThreadSamples,
     perCorePercentFromDocker,
 } from '../lib/server/liveStats';
+import {
+    extractInstalledVersionFromArtifacts,
+    extractMcVersionFromText,
+} from '../lib/server/resolvedVersion';
 import type { IServer } from '../lib/objects/Server';
 
 // 1. Parse Compose snapshot (array & map env, ports, deploy limits, custom properties)
@@ -203,4 +208,22 @@ assert.equal(breakdown.cores[2].activeThreads, 1);
 const framed = `\u0001\u0000\u0000\u0000\u0000\u0000\u0004\u0010S1 cpu  100 0 0 900`;
 assert.equal(cleanExecOutput(framed), 'S1 cpu  100 0 0 900');
 
-console.log('All compose sync and CPU core/thread tests passed.');
+// 6. Resolved display version extraction for LATEST/SNAPSHOT servers
+assert.equal(extractMcVersionFromText('git-Purpur-2345 (MC: 26.3)'), '26.3');
+assert.equal(extractMcVersionFromText('version=1.21.11 online=2 max=50'), '1.21.11');
+assert.equal(
+    extractInstalledVersionFromArtifacts({ versionHistoryJson: '{"currentVersion":"26.3-12-abc (MC: 26.3)"}' }),
+    '26.3'
+);
+assert.equal(
+    extractInstalledVersionFromArtifacts({ latestLog: '[12:00:00 INFO]: Starting minecraft server version 1.21.11\n' }),
+    '1.21.11'
+);
+assert.equal(
+    extractInstalledVersionFromArtifacts({ cacheFileNames: ['mojang_26.4.jar'] }),
+    '26.4'
+);
+const ping = parsePing("127.0.0.1:25565 : version=26.3 online=2 max=50 motd='Hi'");
+assert.deepEqual(ping, { online: 2, max: 50, version: '26.3' });
+
+console.log('All compose sync, CPU core/thread, and resolved version tests passed.');

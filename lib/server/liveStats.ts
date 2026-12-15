@@ -12,6 +12,7 @@ export interface PlayerCount {
     online: number;
     max: number | null;
     names: string[] | null;
+    version?: string;
     /** How it was found */
     source: 'ping' | 'rcon' | 'log' | 'none';
 }
@@ -77,9 +78,15 @@ export function cleanExecOutput(text: string): string {
 }
 
 /** `mc-monitor status` prints `host:port : version=... online=2 max=20 motd='...'` */
-export function parsePing(output: string): { online: number; max: number } | null {
+export function parsePing(output: string): { online: number; max: number; version?: string } | null {
     const match = /online=(\d+)\s+max=(\d+)/i.exec(output);
-    return match ? { online: Number(match[1]), max: Number(match[2]) } : null;
+    if (!match) return null;
+    const versionMatch = /\bversion=([^\s]+)/i.exec(output);
+    return {
+        online: Number(match[1]),
+        max: Number(match[2]),
+        ...(versionMatch ? { version: versionMatch[1] } : {}),
+    };
 }
 
 /** The answer to `list`: "There are 2 of a max of 20 players online: A, B" (older: "There are 2/20 players online:") */
@@ -192,7 +199,7 @@ export function getPlayers(containerId: string, environmentId: number, options: 
                 const pingCmd = 'p="${SERVER_PORT:-}"; [ -z "$p" ] && [ -f /data/server.properties ] && p=$(sed -n \'s/^[[:space:]]*server-port[[:space:]]*=[[:space:]]*//p\' /data/server.properties | tr -d \'\\r\' | head -n1); mc-monitor status --host 127.0.0.1 --port "${p:-25565}" 2>&1';
                 const ping = await exec(containerId, environmentId, pingCmd);
                 const parsed = parsePing(ping.output);
-                if (parsed) return { online: parsed.online, max: parsed.max, names: null, source: 'ping' } satisfies PlayerCount;
+                if (parsed) return { online: parsed.online, max: parsed.max, names: null, ...(parsed.version ? { version: parsed.version } : {}), source: 'ping' } satisfies PlayerCount;
             } catch { /* try the next way */ }
         }
         // 2. RCON. It lists the names, but every call leaves two lines in the log.

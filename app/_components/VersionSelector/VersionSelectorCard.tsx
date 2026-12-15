@@ -11,11 +11,12 @@ interface Props {
     uniqueId: string;
     serverType?: string;
     currentVersion?: string;
+    resolvedVersion?: string;
     onChanged: () => void;
     compact?: boolean;
 }
 
-export default function VersionSelectorCard({ uniqueId, serverType = 'vanilla', currentVersion = 'LATEST', onChanged }: Props) {
+export default function VersionSelectorCard({ uniqueId, serverType = 'vanilla', currentVersion = 'LATEST', resolvedVersion, onChanged }: Props) {
     const { showNotification, showConfirmDialog } = useNotifications();
     const [version, setVersion] = useState(currentVersion || 'LATEST');
     const [prevPropVersion, setPrevPropVersion] = useState(currentVersion);
@@ -118,7 +119,10 @@ export default function VersionSelectorCard({ uniqueId, serverType = 'vanilla', 
             </p>
 
             <label className={styles.field}>
-                <span>Version (current: <strong>{currentVersion || 'LATEST'}</strong>)</span>
+                <span>
+                    Version (current: <strong>{currentVersion || 'LATEST'}</strong>
+                    {resolvedVersion && currentVersion && resolvedVersion !== currentVersion ? ` · ${resolvedVersion}` : ''})
+                </span>
                 {manualMode ? (
                     <input
                         className={styles.input}

@@ -271,7 +271,12 @@ export default function OverviewTab({ info, stats, network, onOpenNetwork }: Pro
                         {info.version && (
                             <div className={styles.kvRow}>
                                 <span className={styles.kvKey}>Version</span>
-                                <span className={`${styles.kvValue} ${styles.mono}`}>{info.version}</span>
+                                <span className={`${styles.kvValue} ${styles.mono}`}>
+                                    {info.version}
+                                    {info.configuredVersion && info.configuredVersion !== info.version ? (
+                                        <span className={styles.muted}> ({info.configuredVersion})</span>
+                                    ) : null}
+                                </span>
                             </div>
                         )}
                         {info.isAdmin && (

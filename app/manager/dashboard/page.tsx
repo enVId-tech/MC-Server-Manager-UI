@@ -40,6 +40,7 @@ interface MCServer {
     players: number;
     maxPlayers: number;
     version: string;
+    configuredVersion?: string;
     subdomainName: string;
 }
 
@@ -49,6 +50,7 @@ interface ServerConfig {
     players: number;
     maxPlayers: number;
     version: string;
+    configuredVersion?: string;
     subdomainName: string;
     id: string;
     // The API reports the state as text
@@ -106,6 +108,7 @@ export default function Dashboard() {
                     players: server.players,
                     maxPlayers: server.maxPlayers,
                     version: server.version,
+                    configuredVersion: server.configuredVersion,
                     subdomainName: server.subdomainName || 'N/A',
                 }));
                 setServers(servers);
@@ -828,7 +831,15 @@ export default function Dashboard() {
                                             </div>
                                             <div>
                                                 <dt>Version</dt>
-                                                <dd>{server.version}</dd>
+                                                <dd
+                                                    title={
+                                                        server.configuredVersion && server.configuredVersion !== server.version
+                                                            ? `Configured as ${server.configuredVersion} (resolved: ${server.version})`
+                                                            : undefined
+                                                    }
+                                                >
+                                                    {server.version}
+                                                </dd>
                                             </div>
                                             <div>
                                                 <dt>Players</dt>
