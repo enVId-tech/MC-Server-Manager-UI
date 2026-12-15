@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import ItzgOptionsPanel from '@/app/_components/ItzgOptions/ItzgOptionsPanel';
+import VersionSelectorCard from '@/app/_components/VersionSelector/VersionSelectorCard';
 import ServerPropertiesSection from '@/app/manager/servers/create/ServerPropertiesSection';
 import {
     getApplicableOptions,
@@ -35,8 +36,9 @@ interface Feedback {
 const TAB_ORDER: SettingsTab[] = ['general', 'world', 'mods', 'advanced', 'properties'];
 
 /** Every setting of the Minecraft container, editable from the server dashboard. */
-export default function ServerSettings({ serverSlug }: { serverSlug: string }) {
+export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged }: { serverSlug: string; uniqueId?: string; onVersionChanged?: () => void }) {
     const [loaded, setLoaded] = useState<LoadedSettings | null>(null);
+    const [reloadTick, setReloadTick] = useState(0);
     const [values, setValues] = useState<OptionValues>({});
     const [properties, setProperties] = useState<Record<string, string>>({});
     const [tab, setTab] = useState<SettingsTab>('general');
@@ -72,7 +74,7 @@ export default function ServerSettings({ serverSlug }: { serverSlug: string }) {
             }
         })();
         return () => { cancelled = true; };
-    }, [serverSlug]);
+    }, [serverSlug, reloadTick]);
 
     const handleChange = useCallback((env: string, value: OptionValue | undefined) => {
         setValues(previous => {
@@ -193,16 +195,29 @@ export default function ServerSettings({ serverSlug }: { serverSlug: string }) {
                     />
                 </>
             ) : (
-                <ItzgOptionsPanel
-                    key={tab}
-                    type={loaded.serverType}
-                    version={loaded.version}
-                    tab={tab}
-                    values={values}
-                    onChange={handleChange}
-                    showPlatformInfo={tab === 'advanced'}
-                    lockedEnv={loaded.lockedEnv}
-                />
+                <>
+                    {tab === 'general' && uniqueId && (
+                        <VersionSelectorCard
+                            uniqueId={uniqueId}
+                            serverType={loaded.serverType}
+                            currentVersion={loaded.version}
+                            onChanged={() => {
+                                onVersionChanged?.();
+                                setReloadTick(prev => prev + 1);
+                            }}
+                        />
+                    )}
+                    <ItzgOptionsPanel
+                        key={tab}
+                        type={loaded.serverType}
+                        version={loaded.version}
+                        tab={tab}
+                        values={values}
+                        onChange={handleChange}
+                        showPlatformInfo={tab === 'advanced'}
+                        lockedEnv={loaded.lockedEnv}
+                    />
+                </>
             )}
         </div>
     );

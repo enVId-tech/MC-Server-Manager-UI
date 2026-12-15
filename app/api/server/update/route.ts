@@ -6,31 +6,51 @@ import portainer from '@/lib/server/portainer';
 import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import { createMinecraftServerFromRecord } from '@/lib/server/minecraft';
-import { syncServerNetwork } from '@/lib/server/network/service';
 import { getContainerName } from '@/lib/server/containerNames';
 import { computeMemoryMb, getPlatformSettings } from '@/lib/server/memory';
+import { applyServerRuntimeConfig } from '@/lib/server/serverRuntime';
 
 const VERSION_PATTERN = /^(LATEST|SNAPSHOT|\d{1,2}\.\d{1,2}(\.\d{1,2})?(-(pre|rc)\d+)?|\d{2}w\d{2}[a-z])$/i;
 
 /**
  * POST /api/server/update   { uniqueId, action: 'image' }                 pulls the newest image and recreates the container
  *                           { uniqueId, action: 'version', version }      moves the server to another Minecraft version
- * Administrators only. The world and files are kept; the container is recreated, which takes a few seconds.
+ *                           { uniqueId, action: 'memory', memoryMb }      sets or resets heap sizing
  */
 export async function POST(request: NextRequest) {
     await dbConnect();
     try {
         const user = await verificationService.getUserFromToken(request);
         if (!user || !user.isActive) return NextResponse.json({ message: 'User not found or inactive.' }, { status: 403 });
-        if (!user.isAdmin) return NextResponse.json({ message: 'Only administrators can update images and versions.' }, { status: 403 });
 
         const body = await BodyParser.parseAuto(request);
+        if (body.action !== 'image' && body.action !== 'version' && body.action !== 'memory') {
+            return NextResponse.json({ message: 'Unknown action.' }, { status: 400 });
+        }
+
+        // Owners can switch their own server's Minecraft version; image pulls and memory caps stay admin-only
+        if (body.action !== 'version' && !user.isAdmin) {
+            return NextResponse.json({ message: 'Only administrators can update images and memory limits.' }, { status: 403 });
+        }
+
         const server = body.uniqueId ? await findServerForUser(user, String(body.uniqueId)) : null;
         if (!server || server.kind === 'proxy') return NextResponse.json({ message: 'Server not found.' }, { status: 404 });
-        if (server.imported) {
-            return NextResponse.json({ message: 'This server was imported. Its container is defined elsewhere, so its image and version are changed there.' }, { status: 409 });
+
+        if (body.action === 'version') {
+            const version = String(body.version ?? '').trim();
+            if (!VERSION_PATTERN.test(version)) return NextResponse.json({ message: 'That is not a valid Minecraft version.' }, { status: 400 });
+            const { details } = await applyServerRuntimeConfig(server, { version }, { restartIfRunning: true });
+            return NextResponse.json({
+                success: true,
+                version,
+                message: `The server is moving to ${version} and restarting.`,
+                details,
+            });
         }
-        if (body.action !== 'image' && body.action !== 'version' && body.action !== 'memory') return NextResponse.json({ message: 'Unknown action.' }, { status: 400 });
+
+        if (server.imported) {
+            return NextResponse.json({ message: 'This server was imported with an external container definition, so container images and memory limits stay managed there.' }, { status: 409 });
+        }
 
         if (body.action === 'memory') {
             const config = (server.serverConfig ?? {}) as unknown as Record<string, unknown>;
@@ -53,22 +73,13 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: true, message: `Memory is ${mb} MB (${mode}). It applies the next time the container is recreated.`, memory: { mb, mode } });
         }
 
-        if (body.action === 'version') {
-            const version = String(body.version ?? '').trim();
-            if (!VERSION_PATTERN.test(version)) return NextResponse.json({ message: 'That is not a Minecraft version.' }, { status: 400 });
-            await Server.updateOne({ _id: server._id }, { $set: { 'serverConfig.version': version } });
-            server.set('serverConfig.version', version);
-        }
-
         const environments = await portainer.getEnvironments();
         if (environments.length === 0) return NextResponse.json({ message: 'No container environment is available.' }, { status: 503 });
         const environmentId = environments[0].Id;
         portainer.DefaultEnvironmentId = environmentId;
 
-        // The version decides which proxies the server can be behind, so that is worked out again first
-        const details: string[] = [];
+        const { syncServerNetwork } = await import('@/lib/server/network/service');
         const synced = await syncServerNetwork(server, { environmentId });
-        details.push(...synced.details);
         const fresh = (await Server.findOne({ _id: server._id })) ?? server;
 
         const stack = await portainer.getStackByName(`minecraft-${fresh.uniqueId}`);
@@ -78,8 +89,8 @@ export async function POST(request: NextRequest) {
 
         return NextResponse.json({
             success: true,
-            message: body.action === 'image' ? 'The image was pulled and the server is restarting.' : `The server is moving to ${body.version} and is restarting.`,
-            details,
+            message: 'The image was pulled and the server is restarting.',
+            details: synced.details,
         });
     } catch (error) {
         console.error('Server update failed:', error);
