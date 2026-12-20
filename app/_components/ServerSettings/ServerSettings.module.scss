@@ -1,10 +1,25 @@
 @use "../../variables" as *;
+@use "sass:color";
+
+$surface-elevated: rgba(18, 25, 38, 0.9);
+$surface-card: rgba(22, 30, 45, 0.92);
+$border-subtle: rgba(148, 163, 184, 0.16);
+$border-strong: rgba(148, 163, 184, 0.28);
+$sky-accent: #3b82f6;
+$sky-glow: #60a5fa;
+$emerald-accent: #22c55e;
+$amber-accent: #f59e0b;
+$coral-accent: #ef4444;
 
 .settings {
   display: flex;
   flex-direction: column;
   gap: 1rem;
-  padding: 1rem;
+  padding: 1.35rem;
+  border: 1px solid $border-subtle;
+  border-radius: 14px;
+  background: $surface-card;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
 }
 
 .header {
@@ -21,87 +36,167 @@
   margin: 0;
   color: $text-secondary;
   font-family: $body-font;
-  font-size: 0.9rem;
-  line-height: 1.5;
+  font-size: 0.88rem;
+  line-height: 1.55;
 }
 
 .state {
   padding: 2rem;
   text-align: center;
+  border: 1px solid $border-subtle;
+  border-radius: 14px;
+  background: $surface-card;
 }
 
 .actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 0.5rem;
+}
 
-  button {
-    padding: 0.55rem 1.1rem;
-    border-radius: 8px;
-    font-family: $body-font;
-    font-size: 0.9rem;
-    font-weight: 600;
-    cursor: pointer;
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  padding: 0.52rem 0.95rem;
+  border: 1px solid $border-subtle;
+  border-radius: 9px;
+  background-color: rgba(148, 163, 184, 0.11);
+  color: $text-primary;
+  font-family: $body-font;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
 
-    &:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
-
-    &:focus-visible {
-      outline: 2px solid $accent-blue;
-      outline-offset: 2px;
-    }
+  &:hover:not(:disabled) {
+    border-color: $border-strong;
+    background-color: rgba(148, 163, 184, 0.2);
+    color: $white;
   }
 
-  .primary {
-    border: 1px solid $accent-blue;
-    background: $accent-blue;
-    color: #fff;
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
-  .secondary {
-    border: 1px solid $border-color;
-    background: transparent;
-    color: $text-primary;
+  &:focus-visible {
+    outline: 2px solid $sky-glow;
+    outline-offset: 2px;
   }
 }
 
-.feedback {
-  padding: 0.7rem 1rem;
-  border: 1px solid $border-color;
-  border-radius: 8px;
-  font-family: $body-font;
-  font-size: 0.9rem;
+.primary {
+  border-color: rgba($sky-glow, 0.45);
+  background: linear-gradient(135deg, $sky-accent, color.scale($sky-accent, $lightness: -12%));
+  color: $white;
 
-  &.success { border-color: #2e9d5b; color: #6fdc9b; }
-  &.error { border-color: #c0443f; color: #f08a86; }
-  &.info { color: $text-secondary; }
+  &:hover:not(:disabled) {
+    background: linear-gradient(135deg, color.scale($sky-accent, $lightness: 6%), $sky-accent);
+    box-shadow: 0 4px 16px rgba($sky-accent, 0.35);
+    color: $white;
+  }
+}
+
+.secondary {
+  border-color: $border-subtle;
+  background-color: rgba(148, 163, 184, 0.11);
+  color: $text-primary;
+}
+
+.small {
+  padding: 0.36rem 0.72rem;
+  font-size: 0.78rem;
+  border-radius: 7px;
+}
+
+.feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  padding: 0.85rem 1.05rem;
+  border: 1px solid $border-subtle;
+  border-radius: 12px;
+  background: $surface-elevated;
+  font-family: $body-font;
+  font-size: 0.86rem;
+  line-height: 1.5;
+
+  &.success {
+    border-color: rgba($emerald-accent, 0.45);
+    background-color: rgba($emerald-accent, 0.1);
+    color: #86efac;
+  }
+
+  &.error {
+    border-color: rgba($coral-accent, 0.5);
+    background-color: rgba($coral-accent, 0.12);
+    color: #fca5a5;
+  }
+
+  &.warning {
+    border-color: rgba($amber-accent, 0.45);
+    background-color: rgba($amber-accent, 0.1);
+    color: #fde68a;
+  }
+
+  &.info {
+    border-color: rgba($sky-accent, 0.42);
+    background-color: rgba($sky-accent, 0.09);
+    color: #bfdbfe;
+  }
 }
 
 .tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem;
-  border-bottom: 1px solid $border-color;
+  gap: 0.3rem;
+  padding: 0.3rem;
+  border-radius: 11px;
+  background: $surface-elevated;
+  border: 1px solid $border-subtle;
 }
 
 .tab {
-  padding: 0.6rem 1rem;
-  border: 0;
-  border-bottom: 2px solid transparent;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid transparent;
+  border-radius: 8px;
   background: transparent;
   color: $text-secondary;
   font-family: $body-font;
-  font-size: 0.9rem;
+  font-size: 0.86rem;
+  font-weight: 600;
   cursor: pointer;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+
+  &:hover {
+    color: $white;
+    background: rgba(148, 163, 184, 0.08);
+  }
 
   &.active {
-    border-bottom-color: $accent-blue;
-    color: $text-primary;
+    color: $white;
+    background: rgba($sky-accent, 0.2);
+    border-color: rgba($sky-accent, 0.42);
   }
 
   &:focus-visible {
-    outline: 2px solid $accent-blue;
+    outline: 2px solid $sky-glow;
     outline-offset: -2px;
+  }
+}
+
+.selectorsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+
+  @media (max-width: $tablet) {
+    grid-template-columns: 1fr;
   }
 }

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import ItzgOptionsPanel from '@/app/_components/ItzgOptions/ItzgOptionsPanel';
 import VersionSelectorCard from '@/app/_components/VersionSelector/VersionSelectorCard';
+import ServerTypeSelectorCard from '@/app/_components/ServerTypeSelector/ServerTypeSelectorCard';
 import ServerPropertiesSection from '@/app/manager/servers/create/ServerPropertiesSection';
 import {
     getApplicableOptions,
@@ -153,21 +154,21 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
                     Changes are saved here and take effect when the server is recreated, which keeps its world and files.
                 </p>
                 <div className={styles.actions}>
-                    <button type="button" className={styles.secondary} disabled={saving || !dirty} onClick={() => save(false)}>
+                    <button type="button" className={`${styles.btn} ${styles.secondary}`} disabled={saving || !dirty} onClick={() => save(false)}>
                         Save
                     </button>
-                    <button type="button" className={styles.primary} disabled={saving || (!dirty && !(loaded.missingInCompose?.length))} onClick={() => save(true)}>
+                    <button type="button" className={`${styles.btn} ${styles.primary}`} disabled={saving || (!dirty && !(loaded.missingInCompose?.length))} onClick={() => save(true)}>
                         {saving ? 'Saving…' : 'Save and apply'}
                     </button>
                 </div>
             </div>
 
             {loaded.missingInCompose && loaded.missingInCompose.length > 0 && (
-                <div className={`${styles.feedback} ${styles.info}`} role="note" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <div className={`${styles.feedback} ${styles.info}`} role="note">
                     <span>
                         Docker Compose is missing {loaded.missingInCompose.length} website setting{loaded.missingInCompose.length === 1 ? '' : 's'} ({loaded.missingInCompose.slice(0, 6).join(', ')}{loaded.missingInCompose.length > 6 ? ', …' : ''}). Existing Compose settings remain authoritative; click to recreate only the missing ones.
                     </span>
-                    <button type="button" className={styles.secondary} disabled={saving} onClick={() => save(false, true)}>
+                    <button type="button" className={`${styles.btn} ${styles.secondary} ${styles.small}`} disabled={saving} onClick={() => save(false, true)}>
                         Recreate missing in Compose
                     </button>
                 </div>
@@ -214,15 +215,25 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
             ) : (
                 <>
                     {tab === 'general' && uniqueId && (
-                        <VersionSelectorCard
-                            uniqueId={uniqueId}
-                            serverType={loaded.serverType}
-                            currentVersion={loaded.version}
-                            onChanged={() => {
-                                onVersionChanged?.();
-                                setReloadTick(prev => prev + 1);
-                            }}
-                        />
+                        <div className={styles.selectorsGrid}>
+                            <VersionSelectorCard
+                                uniqueId={uniqueId}
+                                serverType={loaded.serverType}
+                                currentVersion={loaded.version}
+                                onChanged={() => {
+                                    onVersionChanged?.();
+                                    setReloadTick(prev => prev + 1);
+                                }}
+                            />
+                            <ServerTypeSelectorCard
+                                uniqueId={uniqueId}
+                                currentType={loaded.serverType}
+                                onChanged={() => {
+                                    onVersionChanged?.();
+                                    setReloadTick(prev => prev + 1);
+                                }}
+                            />
+                        </div>
                     )}
                     <ItzgOptionsPanel
                         key={tab}
