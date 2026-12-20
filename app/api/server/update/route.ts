@@ -10,12 +10,14 @@ import { getContainerName } from '@/lib/server/containerNames';
 import { computeMemoryMb, getPlatformSettings } from '@/lib/server/memory';
 import { applyServerRuntimeConfig } from '@/lib/server/serverRuntime';
 import { applyMergedComposeToServer, syncServerFromCompose } from '@/lib/server/composeSync';
+import { getServerType } from '@/lib/data/itzg';
 
 const VERSION_PATTERN = /^(LATEST|SNAPSHOT|\d{1,2}\.\d{1,2}(\.\d{1,2})?(-(pre|rc)\d+)?|\d{2}w\d{2}[a-z])$/i;
 
 /**
  * POST /api/server/update   { uniqueId, action: 'image' }                 pulls the newest image and recreates the container
  *                           { uniqueId, action: 'version', version }      moves the server to another Minecraft version
+ *                           { uniqueId, action: 'type', serverType }      switches the server software type (e.g. Purpur -> Paper / Forge)
  *                           { uniqueId, action: 'memory', memoryMb }      sets or resets heap sizing
  */
 export async function POST(request: NextRequest) {
@@ -25,12 +27,12 @@ export async function POST(request: NextRequest) {
         if (!user || !user.isActive) return NextResponse.json({ message: 'User not found or inactive.' }, { status: 403 });
 
         const body = await BodyParser.parseAuto(request);
-        if (body.action !== 'image' && body.action !== 'version' && body.action !== 'memory') {
+        if (body.action !== 'image' && body.action !== 'version' && body.action !== 'type' && body.action !== 'memory') {
             return NextResponse.json({ message: 'Unknown action.' }, { status: 400 });
         }
 
-        // Owners can switch their own server's Minecraft version; image pulls and memory caps stay admin-only
-        if (body.action !== 'version' && !user.isAdmin) {
+        // Owners can switch their own server's Minecraft version or type; image pulls and memory caps stay admin-only
+        if (body.action !== 'version' && body.action !== 'type' && !user.isAdmin) {
             return NextResponse.json({ message: 'Only administrators can update images and memory limits.' }, { status: 403 });
         }
 
@@ -45,6 +47,22 @@ export async function POST(request: NextRequest) {
                 success: true,
                 version,
                 message: `The server is moving to ${version} and restarting.`,
+                details,
+            });
+        }
+
+        if (body.action === 'type') {
+            const rawType = String(body.serverType ?? '').trim();
+            const typeDef = getServerType(rawType);
+            if (!typeDef) {
+                return NextResponse.json({ message: `Unknown server type "${rawType}".` }, { status: 400 });
+            }
+            const { details } = await applyServerRuntimeConfig(server, { serverType: typeDef.id }, { restartIfRunning: true });
+            return NextResponse.json({
+                success: true,
+                serverType: typeDef.id,
+                serverTypeName: typeDef.name,
+                message: `The server is switching to ${typeDef.name} and restarting.`,
                 details,
             });
         }

@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { FaDocker, FaMemory } from 'react-icons/fa';
 import VersionSelectorCard from '@/app/_components/VersionSelector/VersionSelectorCard';
+import ServerTypeSelectorCard from '@/app/_components/ServerTypeSelector/ServerTypeSelectorCard';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../dashboard.module.scss';
 import { postJson, type ServerInfo } from './types';
@@ -48,7 +49,7 @@ export default function AdminTab({ info, onChanged }: { info: ServerInfo; onChan
     };
 
     return (
-        <div className={`${styles.grid} ${styles.cols3}`}>
+        <div className={`${styles.grid} ${styles.cols2}`}>
             <section className={styles.card}>
                 <div className={styles.cardHeader}>
                     <h2><span className={styles.cardIcon}><FaMemory aria-hidden="true" /></span> Memory</h2>
@@ -81,6 +82,12 @@ export default function AdminTab({ info, onChanged }: { info: ServerInfo; onChan
                 serverType={info.serverType}
                 currentVersion={info.configuredVersion ?? info.version}
                 resolvedVersion={info.version}
+                onChanged={onChanged}
+            />
+
+            <ServerTypeSelectorCard
+                uniqueId={info.uniqueId}
+                currentType={info.serverType}
                 onChanged={onChanged}
             />
         </div>

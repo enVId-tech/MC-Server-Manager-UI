@@ -96,22 +96,22 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
     }, []);
 
     // What the server is. A missing or foreign server ends here with a message instead of an empty dashboard
-    useEffect(() => {
-        let cancelled = false;
-        (async () => {
-            const response = await fetch(`/api/server/info?server=${encodeURIComponent(slug)}`);
-            const data = await response.json().catch(() => ({}));
-            // Not signed in: the API answers 'User not found.'
-            if (response.status === 401 || data.message === 'User not found.') {
-                router.push('/auth/login');
-                return;
-            }
-            if (cancelled) return;
-            if (!response.ok) setLoadError(data.message ?? 'The server could not be loaded.');
-            else setInfo(data as ServerInfo);
-        })();
-        return () => { cancelled = true; };
+    const loadInfo = useCallback(async () => {
+        const response = await fetch(`/api/server/info?server=${encodeURIComponent(slug)}`);
+        const data = await response.json().catch(() => ({}));
+        // Not signed in: the API answers 'User not found.'
+        if (response.status === 401 || data.message === 'User not found.') {
+            router.push('/auth/login');
+            return;
+        }
+        if (!response.ok) setLoadError(data.message ?? 'The server could not be loaded.');
+        else setInfo(data as ServerInfo);
     }, [slug, router]);
+
+    useEffect(() => {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- loads server metadata for the route slug
+        void loadInfo();
+    }, [loadInfo]);
 
     const loadStats = useCallback(async () => {
         if (!info) return;
@@ -433,9 +433,9 @@ export default function ServerDashboard({ params }: { params: Promise<{ slug: st
                             <WorldUpload uniqueId={info.uniqueId} version={info.version} running={running} />
                         </div>
                     )}
-                    {tab === 'settings' && !isProxy && <ServerSettings serverSlug={slug} uniqueId={info.uniqueId} onVersionChanged={() => void loadStats()} />}
+                    {tab === 'settings' && !isProxy && <ServerSettings serverSlug={slug} uniqueId={info.uniqueId} onVersionChanged={() => { void loadInfo(); void loadStats(); }} />}
                     {tab === 'network' && !isProxy && <NetworkTab info={info} network={network} onChanged={() => void loadNetwork()} />}
-                    {tab === 'admin' && info.isAdmin && <AdminTab info={info} onChanged={() => void loadStats()} />}
+                    {tab === 'admin' && info.isAdmin && <AdminTab info={info} onChanged={() => { void loadInfo(); void loadStats(); }} />}
                 </main>
             </div>
 

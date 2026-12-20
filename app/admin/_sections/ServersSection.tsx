@@ -420,6 +420,8 @@ export default function ServersSection() {
 
             {editTarget && (() => {
                 const currentVer = editTarget.serverConfig?.version ?? 'LATEST';
+                const currentType = (editTarget.serverConfig?.serverType ?? 'vanilla').toLowerCase();
+                const typeChanged = editType.toLowerCase() !== currentType;
                 const trimmedVer = editVersion.trim();
                 const isDowngrade = Boolean(
                     trimmedVer
@@ -467,6 +469,12 @@ export default function ServersSection() {
                                         ))}
                                     </select>
                                 </label>
+
+                                {typeChanged && (
+                                    <div className={styles.alertBox}>
+                                        <strong>Highly dangerous:</strong> Switching server types ({currentType} → {editType}) will likely result in world, chunk, or config corruption if done improperly. Plugins and mods are <strong>not interchangeable</strong> between server types. Back up the server first.
+                                    </div>
+                                )}
 
                                 <div className={styles.field}>
                                     <div className={styles.versionRowHeader}>
@@ -528,7 +536,7 @@ export default function ServersSection() {
                             </div>
                             <div className={styles.modalActions}>
                                 <button type="button" className={styles.btn} disabled={savingEdit} onClick={() => setEditTarget(null)}>Cancel</button>
-                                <button type="submit" className={`${styles.btn} ${isDowngrade ? styles.danger : styles.primary}`} disabled={savingEdit}>
+                                <button type="submit" className={`${styles.btn} ${isDowngrade || typeChanged ? styles.danger : styles.primary}`} disabled={savingEdit}>
                                     {savingEdit ? 'Saving & applying…' : 'Save changes'}
                                 </button>
                             </div>
