@@ -10,8 +10,18 @@ import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
 import { createBackupStream } from '@/lib/server/backup';
 import { getContainerName } from '@/lib/server/containerNames';
-import { getServerBasePath, getServerFolderPath } from '@/lib/server/serverPaths';
+import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
+import {
+    assertBackupPathWithinRoot,
+    buildBackupTarget,
+    getBackupRoot,
+    getBackupsBaseFolder,
+    getStructuredServerBackupFolder,
+    isBackupStructurePreserved,
+    resolveLocalBackupPath,
+    type BackupTarget,
+} from './paths';
 import { effectivePolicy, getBackupDefaults } from './settings';
 
 /** Most that is held in memory when the storage is WebDAV, which cannot be written as a stream */
@@ -23,36 +33,42 @@ const PER_RUN = 2;
 
 const running = new Set<string>();
 
-function backupFolder(serverId: string): string {
-    return `${getServerBasePath()}/.backups/${serverId}`;
-}
-
 function stamp(date: Date): string {
     return date.toISOString().replace(/\.\d+Z$/, '').replace('T', '_').replace(/:/g, '-');
 }
 
-/** Absolute path of a storage path on this machine, only for local storage and never outside its root */
-function localPath(virtualPath: string): string | null {
-    const root = getLocalStorageRoot();
-    if (!root) return null;
-    const absolute = path.resolve(root, `.${virtualPath}`);
-    return absolute.startsWith(path.resolve(root) + path.sep) ? absolute : null;
+/** Streams a zip directly to a local filesystem path inside the given root, rejecting symlink escapes */
+async function writeLocalZip(root: string, target: string, source: Readable): Promise<number> {
+    await fsp.mkdir(root, { recursive: true });
+    await assertBackupPathWithinRoot(root, target, false);
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await assertBackupPathWithinRoot(root, target, false);
+
+    const partial = `${target}.partial`;
+    try {
+        await pipeline(source, fs.createWriteStream(partial));
+        await fsp.rename(partial, target);
+    } catch (error) {
+        await fsp.rm(partial, { force: true });
+        throw error;
+    }
+    return (await fsp.stat(target)).size;
 }
 
-/** Writes a zip stream to the storage. Local storage is written as a stream, WebDAV in one piece */
-async function writeZip(virtualPath: string, source: Readable): Promise<number> {
-    const target = localPath(virtualPath);
-    if (target) {
-        await fsp.mkdir(path.dirname(target), { recursive: true });
-        const partial = `${target}.partial`;
-        try {
-            await pipeline(source, fs.createWriteStream(partial));
-            await fsp.rename(partial, target);
-        } catch (error) {
-            await fsp.rm(partial, { force: true });
-            throw error;
+/** Writes a zip stream to custom BACKUP_PATH or storage. Local storage is written as a stream, WebDAV in one piece */
+async function writeZip(target: BackupTarget, source: Readable): Promise<number> {
+    if (target.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot || !target.absolutePath) {
+            throw new Error('BACKUP_PATH is not configured.');
         }
-        return (await fsp.stat(target)).size;
+        return writeLocalZip(backupRoot, target.absolutePath, source);
+    }
+
+    const localRoot = getLocalStorageRoot();
+    const localTarget = resolveLocalBackupPath(target, { localStorageRoot: localRoot });
+    if (localRoot && localTarget) {
+        return writeLocalZip(localRoot, localTarget, source);
     }
 
     const chunks: Buffer[] = [];
@@ -63,18 +79,32 @@ async function writeZip(virtualPath: string, source: Readable): Promise<number> 
         if (size > MAX_WEBDAV_BYTES) throw new Error('The backup is too large to store over WebDAV. Use local storage for big servers.');
         chunks.push(buffer);
     }
-    const folder = path.posix.dirname(virtualPath);
-    for (const part of [`${getServerBasePath()}/.backups`, folder]) {
+    const folders = [...new Set([getBackupsBaseFolder(), target.folder])];
+    for (const part of folders) {
         if (!(await serverStorage.exists(part))) await serverStorage.createDirectory(part);
     }
-    await serverStorage.uploadFile(virtualPath, Buffer.concat(chunks), true);
+    await serverStorage.uploadFile(target.path, Buffer.concat(chunks), true);
     return size;
 }
 
 /** The zip of a backup as a stream for the download */
-export async function readBackup(backup: Pick<IBackup, 'path'>): Promise<Readable> {
-    const local = localPath(backup.path);
-    if (local) {
+export async function readBackup(backup: Pick<IBackup, 'path' | 'location'>): Promise<Readable> {
+    if (backup.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) {
+            throw new Error('This backup is stored in a custom backup folder, but BACKUP_PATH is not configured.');
+        }
+        const local = resolveLocalBackupPath(backup, { backupRoot });
+        if (!local) throw new Error('The backup path is invalid.');
+        await assertBackupPathWithinRoot(backupRoot, local, true);
+        await fsp.access(local);
+        return fs.createReadStream(local);
+    }
+
+    const localRoot = getLocalStorageRoot();
+    const local = resolveLocalBackupPath(backup, { localStorageRoot: localRoot });
+    if (localRoot && local) {
+        await assertBackupPathWithinRoot(localRoot, local, true);
         await fsp.access(local);
         return fs.createReadStream(local);
     }
@@ -126,18 +156,27 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
 
         const safeName = server.serverName.replace(/[^\w.-]+/g, '_') || 'server';
         const fileName = `${safeName}-${stamp(started)}.zip`;
-        const virtualPath = `${backupFolder(server.uniqueId)}/${stamp(started)}-${kind}.zip`;
+        const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
         const secrets = await collectSecrets(server);
         const resume = await pauseSaving(server);
         let sizeBytes: number;
         try {
-            sizeBytes = await writeZip(virtualPath, createBackupStream(base, { secrets }));
+            sizeBytes = await writeZip(target, createBackupStream(base, { secrets }));
         } finally {
             await resume();
         }
 
-        const record = await Backup.create({ serverId: server.uniqueId, serverName: server.serverName, ownerEmail: server.email, kind, fileName, path: virtualPath, sizeBytes });
+        const record = await Backup.create({
+            serverId: server.uniqueId,
+            serverName: server.serverName,
+            ownerEmail: server.email,
+            kind,
+            fileName,
+            path: target.path,
+            location: target.location,
+            sizeBytes,
+        });
         await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
         return record;
     } catch (error) {
@@ -155,10 +194,28 @@ export function isBackupRunning(serverId: string): boolean {
 
 /** Deletes one backup: its file and its record */
 export async function deleteBackup(backup: IBackup): Promise<void> {
-    try {
-        await serverStorage.deleteFile(backup.path);
-    } catch {
-        // A file that is already gone is what was wanted
+    if (backup.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) {
+            throw new Error('This backup is stored in a custom backup folder, but BACKUP_PATH is not configured.');
+        }
+        const local = resolveLocalBackupPath(backup, { backupRoot });
+        if (local) {
+            try {
+                await assertBackupPathWithinRoot(backupRoot, local, false);
+                await fsp.rm(local, { force: true });
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                    throw error;
+                }
+            }
+        }
+    } else {
+        try {
+            await serverStorage.deleteFile(backup.path);
+        } catch {
+            // A file that is already gone is what was wanted
+        }
     }
     await Backup.deleteOne({ _id: backup._id });
 }
@@ -167,11 +224,31 @@ export async function deleteBackup(backup: IBackup): Promise<void> {
 export async function deleteAllBackups(serverId: string): Promise<number> {
     await dbConnect();
     const all = await Backup.find({ serverId });
+    const hadStorageBackup = all.some(item => item.location !== 'custom');
     for (const backup of all) await deleteBackup(backup);
-    try {
-        await serverStorage.deleteDirectoryRecursively(backupFolder(serverId));
-    } catch {
-        // Nothing was there
+
+    // Only delete the per-server directory when structured folders are enabled; never remove a shared flat folder
+    if (isBackupStructurePreserved()) {
+        const structuredFolder = getStructuredServerBackupFolder(serverId);
+        const backupRoot = getBackupRoot();
+        if (backupRoot) {
+            const customDir = resolveLocalBackupPath({ path: structuredFolder, location: 'custom' }, { backupRoot });
+            if (customDir) {
+                try {
+                    await assertBackupPathWithinRoot(backupRoot, customDir, false);
+                    await fsp.rm(customDir, { recursive: true, force: true });
+                } catch {
+                    // Nothing was there
+                }
+            }
+        }
+        if (hadStorageBackup || !backupRoot) {
+            try {
+                await serverStorage.deleteDirectoryRecursively(structuredFolder);
+            } catch {
+                // Nothing was there
+            }
+        }
     }
     return all.length;
 }

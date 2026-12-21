@@ -10,8 +10,10 @@ export interface IBackup extends pkg.Document {
     /** 'auto' by the schedule, 'manual' made by an administrator */
     kind: 'auto' | 'manual';
     fileName: string;
-    /** Storage path of the zip */
+    /** Storage path of the zip (relative to BACKUP_PATH when location is 'custom', otherwise virtual storage path) */
     path: string;
+    /** Where the backup file is stored: default server storage or custom BACKUP_PATH volume */
+    location?: 'storage' | 'custom';
     sizeBytes: number;
     createdAt: Date;
 }
@@ -23,6 +25,7 @@ const BackupSchema = new pkg.Schema({
     kind: { type: String, enum: ['auto', 'manual'], default: 'auto' },
     fileName: { type: String, required: true },
     path: { type: String, required: true },
+    location: { type: String, enum: ['storage', 'custom'], default: 'storage' },
     sizeBytes: { type: Number, default: 0 },
 }, { timestamps: { createdAt: true, updatedAt: false } });
 

@@ -11,6 +11,7 @@ interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number
 
 interface BackupsData {
     defaults: { enabled: boolean; intervalHours: number; keep: number };
+    storage?: { customPath: boolean; preserveStructure: boolean; path: string };
     servers: Array<{
         uniqueId: string; serverName: string; owner: string; policy: Policy; rawPolicy: RawPolicy;
         lastBackupAt: string | null; lastBackupError: string | null; running: boolean; count: number; bytes: number;
@@ -219,6 +220,14 @@ export default function BackupsSection() {
             {backups.error && <div className={`${styles.notice} ${styles.error}`}>{backups.error}</div>}
             {backups.data && (
                 <>
+                    {backups.data.storage && (
+                        <div className={styles.notice}>
+                            Backup location: <code>{backups.data.storage.path}</code> (
+                            {backups.data.storage.customPath ? 'custom BACKUP_PATH' : 'default server storage'} ·{' '}
+                            {backups.data.storage.preserveStructure ? 'original directory structure preserved' : 'flat single folder'}
+                            ). Configure with <code>BACKUP_PATH</code> and <code>BACKUP_PRESERVE_STRUCTURE</code> in Docker Compose.
+                        </div>
+                    )}
                     <DefaultsCard key={JSON.stringify(backups.data.defaults)} data={backups.data.defaults} onSaved={() => void backups.reload()} />
 
                     <section className={styles.card}>

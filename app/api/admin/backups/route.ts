@@ -4,6 +4,7 @@ import Backup from '@/lib/objects/Backup';
 import Server from '@/lib/objects/Server';
 import { requireAdmin } from '@/lib/server/auth';
 import { effectivePolicy, getBackupDefaults, setBackupDefaults } from '@/lib/server/backups/settings';
+import { getBackupStorageInfo } from '@/lib/server/backups/paths';
 import { isBackupRunning } from '@/lib/server/backups/service';
 
 /**
@@ -27,6 +28,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
         success: true,
         defaults,
+        storage: getBackupStorageInfo(),
         servers: servers.map(server => ({
             uniqueId: server.uniqueId,
             serverName: server.serverName,
