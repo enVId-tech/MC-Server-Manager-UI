@@ -85,12 +85,12 @@ async function main() {
     assert.equal(redactKnownSecrets(Buffer.from('a short'), ['short']).toString(), 'a short', 'short values are not treated as secrets');
     assert.equal(redactKnownSecrets(Buffer.from(`x ${SECRET} y`), [SECRET]).toString(), 'x  y');
 
-    const defaults = { enabled: true, intervalHours: 24, keep: 7 };
+    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true };
     assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'full' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults), { enabled: true, intervalHours: 6, keep: 3, source: 'custom', scope: 'worlds' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, defaults), { enabled: true, intervalHours: 6, keep: 3, source: 'custom', scope: 'full' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults), { enabled: true, intervalHours: 6, keep: 3, incremental: true, source: 'custom', scope: 'worlds' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, { ...defaults, incremental: false }), { enabled: true, intervalHours: 6, keep: 3, incremental: false, source: 'custom', scope: 'full' });
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 720);
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).keep, 1);
     assert.equal(cleanPolicy({ mode: 'nope' }), null);

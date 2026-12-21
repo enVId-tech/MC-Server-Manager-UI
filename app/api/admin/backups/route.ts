@@ -9,7 +9,7 @@ import { isBackupRunning } from '@/lib/server/backups/service';
 
 /**
  * GET /api/admin/backups  the default backup rule and, for every server, the rule it follows and its backups
- * PUT /api/admin/backups  { enabled, intervalHours, keep }  changes the default rule
+ * PUT /api/admin/backups  { enabled, intervalHours, keep, incremental }  changes the default rule
  *
  * The rules of single servers are changed through POST /api/server/backups, which is administrators only too.
  */
@@ -53,6 +53,6 @@ export async function PUT(request: NextRequest) {
     const auth = await requireAdmin(request);
     if (auth.response) return auth.response;
     const body = await request.json().catch(() => ({}));
-    await setBackupDefaults({ enabled: body?.enabled, intervalHours: body?.intervalHours, keep: body?.keep });
+    await setBackupDefaults({ enabled: body?.enabled, intervalHours: body?.intervalHours, keep: body?.keep, incremental: body?.incremental });
     return NextResponse.json({ success: true, defaults: await getBackupDefaults() });
 }

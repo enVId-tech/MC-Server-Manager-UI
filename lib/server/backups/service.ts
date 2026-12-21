@@ -10,7 +10,7 @@ import BackupManifest from '@/lib/objects/BackupManifest';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
-import { createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
+import { createBackupStream, createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
 import { getContainerName } from '@/lib/server/containerNames';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
@@ -273,23 +273,23 @@ async function findLatestSnapshotParent(
     scope: BackupScope,
     location: BackupLocation,
 ): Promise<{ parent: IBackup; effective: Record<string, SnapshotFileEntry> } | null> {
-    const candidates = await Backup.find({
-        serverId,
-        scope,
-        snapshotType: { $in: ['base', 'delta'] },
-    }).sort({ createdAt: -1 });
+    const candidates = await Backup.find({ serverId, scope }).sort({ createdAt: -1 });
 
     // Only chain snapshots stored on the same root (custom BACKUP_PATH vs default storage)
     const compatible = candidates.filter(item => (item.location ?? 'storage') === location);
     if (compatible.length === 0) return null;
 
-    const nodes = compatible.map(item => ({
+    // If the newest backup was a standalone whole backup (incremental toggled off), start a fresh base chain
+    if ((compatible[0].snapshotType ?? 'full') === 'full') return null;
+
+    const snapshotCandidates = compatible.filter(item => item.snapshotType === 'base' || item.snapshotType === 'delta');
+    const nodes = snapshotCandidates.map(item => ({
         id: String(item._id),
         snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
         parentId: item.parentId ?? null,
     }));
 
-    for (const candidate of compatible) {
+    for (const candidate of snapshotCandidates) {
         try {
             const chain = resolveChain(nodes, String(candidate._id));
             const manifests: SnapshotManifest[] = [];
@@ -375,10 +375,39 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
         const fileName = `${safeName}-${scope === 'worlds' ? 'worlds-' : ''}${stamp(started)}.zip`;
         const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
+        const defaults = await getBackupDefaults();
+        const secrets = await collectSecrets(server);
+
+        if (!defaults.incremental) {
+            // Standalone whole-folder backup mode (incremental snapshots toggled off)
+            const resume = await pauseSaving(server);
+            let sizeBytes: number;
+            try {
+                sizeBytes = await writeZip(target, createBackupStream(base, { secrets, scope }));
+            } finally {
+                await resume();
+            }
+
+            const record = await Backup.create({
+                serverId: server.uniqueId,
+                serverName: server.serverName,
+                ownerEmail: server.email,
+                kind,
+                scope,
+                snapshotType: 'full',
+                parentId: null,
+                fileName,
+                path: target.path,
+                location: target.location,
+                sizeBytes,
+            });
+            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
+            return record;
+        }
+
         const parentInfo = await findLatestSnapshotParent(server.uniqueId, scope, target.location);
         const snapshotType = parentInfo ? 'delta' : 'base';
 
-        const secrets = await collectSecrets(server);
         const resume = await pauseSaving(server);
         let sizeBytes: number;
         let manifest: SnapshotManifest;

@@ -36,6 +36,8 @@ export interface IPlatformSettings extends pkg.Document {
     backupIntervalHours: number;
     /** Automatic backups kept per server; older ones are deleted */
     backupKeep: number;
+    /** Store backups as incremental snapshots (default true) or standalone full zips (false) */
+    backupIncremental: boolean;
     /** Keys of found servers that administrators chose not to add to the dashboard */
     ignoredImportKeys: string[];
     /** Periodically sweep the network share to detect manually deleted server folders */
@@ -63,6 +65,7 @@ const PlatformSettingsSchema = new pkg.Schema({
     backupEnabled: { type: Boolean, default: true },
     backupIntervalHours: { type: Number, default: 24, min: 1, max: 720 },
     backupKeep: { type: Number, default: 7, min: 1, max: 100 },
+    backupIncremental: { type: Boolean, default: true },
     ignoredImportKeys: { type: [String], default: [] },
     shareSweepEnabled: { type: Boolean, default: true },
     shareSourceOfTruth: { type: String, enum: ['share', 'manager'], default: 'share' },

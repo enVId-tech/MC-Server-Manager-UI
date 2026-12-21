@@ -38,9 +38,9 @@ interface RawPolicy {
 interface BackupsResponse {
     isAdmin?: boolean;
     running: boolean;
-    policy: { enabled: boolean; intervalHours: number; keep: number; source: 'default' | 'custom' | 'off'; scope: BackupScope };
+    policy: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean; source: 'default' | 'custom' | 'off'; scope: BackupScope };
     rawPolicy?: RawPolicy;
-    defaults?: { enabled: boolean; intervalHours: number; keep: number };
+    defaults?: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean };
     nextBackupAt: string | null;
     lastBackupAt: string | null;
     lastBackupError?: string | null;
@@ -205,6 +205,10 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         <span className={styles.kvKey}>What is backed up</span>
                         <span className={styles.kvValue}>{policy.scope === 'full' ? 'Entire server' : 'Worlds and dimensions only'}</span>
                     </div>
+                    <div className={styles.kvRow}>
+                        <span className={styles.kvKey}>Storage mode</span>
+                        <span className={styles.kvValue}>{policy.incremental ? 'Incremental snapshots' : 'Full standalone zips'}</span>
+                    </div>
                     {policy.enabled && (
                         <div className={styles.kvRow}>
                             <span className={styles.kvKey}>Retention</span>
@@ -227,7 +231,12 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         Last backup error: {data.lastBackupError}
                     </div>
                 )}
-                <p>Backups are stored as incremental snapshots: only files changed since the previous snapshot are saved, and downloading stitches the full folder back together automatically. Proxy secrets and keys are always excluded.{isAdmin ? '' : ' Administrators manage the schedule and scope.'}</p>
+                <p>
+                    {policy.incremental
+                        ? 'Backups are stored as incremental snapshots: only files changed since the previous snapshot are saved, and downloading stitches the full folder back together automatically.'
+                        : 'Each backup is saved wholly as a standalone zip.'}{' '}
+                    Proxy secrets and keys are always excluded.{isAdmin ? '' : ' Administrators manage the schedule, mode, and scope.'}
+                </p>
 
                 {isAdmin && (
                     <div style={{ marginTop: '1.1rem', paddingTop: '1rem', borderTop: '1px solid rgba(148, 163, 184, 0.16)', display: 'grid', gap: '0.75rem' }}>

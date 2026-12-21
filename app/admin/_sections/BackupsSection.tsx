@@ -7,11 +7,11 @@ import styles from '../admin.module.scss';
 import { adminSend, useAdminData } from './shared';
 
 type BackupScope = 'worlds' | 'full';
-interface Policy { enabled: boolean; intervalHours: number; keep: number; source: 'default' | 'custom' | 'off'; scope: BackupScope }
+interface Policy { enabled: boolean; intervalHours: number; keep: number; incremental: boolean; source: 'default' | 'custom' | 'off'; scope: BackupScope }
 interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: BackupScope }
 
 interface BackupsData {
-    defaults: { enabled: boolean; intervalHours: number; keep: number };
+    defaults: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean };
     storage?: { customPath: boolean; preserveStructure: boolean; path: string };
     servers: Array<{
         uniqueId: string; serverName: string; owner: string; policy: Policy; rawPolicy: RawPolicy;
@@ -62,13 +62,18 @@ function ruleText(policy: Policy): string {
 function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSaved: () => void }) {
     const { showNotification } = useNotifications();
     const [enabled, setEnabled] = useState(data.enabled);
+    const [incremental, setIncremental] = useState(data.incremental);
     const [hours, setHours] = useState(String(data.intervalHours));
     const [keep, setKeep] = useState(String(data.keep));
     const [saving, setSaving] = useState(false);
 
     const save = async () => {
         setSaving(true);
-        const response = await fetch('/api/admin/backups', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled, intervalHours: Number(hours), keep: Number(keep) }) });
+        const response = await fetch('/api/admin/backups', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled, incremental, intervalHours: Number(hours), keep: Number(keep) }),
+        });
         setSaving(false);
         showNotification({ type: response.ok ? 'success' : 'error', title: 'Backups', message: response.ok ? 'The default rule is saved.' : 'The default rule could not be saved.' });
         if (response.ok) onSaved();
@@ -87,6 +92,10 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
                 <label className={styles.field}>
                     <span><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Back up servers automatically</span>
                     <span className={styles.hint}>Turns the schedule on or off for every server that follows the default.</span>
+                </label>
+                <label className={styles.field}>
+                    <span><input type="checkbox" checked={incremental} onChange={event => setIncremental(event.target.checked)} /> Use incremental snapshots</span>
+                    <span className={styles.hint}>Enabled by default: stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip.</span>
                 </label>
                 <label className={styles.field}>Hours between backups
                     <input className={styles.input} type="number" min={1} max={720} value={hours} onChange={event => setHours(event.target.value)} />
