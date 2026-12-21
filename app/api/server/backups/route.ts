@@ -183,6 +183,9 @@ export async function DELETE(request: NextRequest) {
         return NextResponse.json({ success: true });
     } catch (error) {
         console.error('Backup delete error:', error);
-        return NextResponse.json({ message: 'Failed to delete the backup.' }, { status: 500 });
+        return NextResponse.json(
+            { message: error instanceof Error ? error.message : 'Failed to delete the backup.' },
+            { status: 500 },
+        );
     }
 }

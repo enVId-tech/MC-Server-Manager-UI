@@ -637,8 +637,8 @@ export function isBackupRunning(serverId: string): boolean {
     return running.has(serverId);
 }
 
-/** Helper that writes a merged zip buffer/file over an existing backup document's path safely. */
-async function overwriteBackupZip(targetBackup: IBackup, sourceZipPath: string): Promise<number> {
+/** Resolves the local target path and root for overwriting a backup zip atomically in place (or null for WebDAV). */
+function getLocalOverwriteTarget(targetBackup: IBackup): { root: string; abs: string } | null {
     if (targetBackup.location === 'custom') {
         const backupRoot = getBackupRoot();
         if (!backupRoot) {
@@ -646,21 +646,88 @@ async function overwriteBackupZip(targetBackup: IBackup, sourceZipPath: string):
         }
         const targetAbs = resolveLocalBackupPath(targetBackup, { backupRoot });
         if (!targetAbs) throw new Error('Target backup path is invalid.');
-        return writeLocalZip(backupRoot, targetAbs, fs.createReadStream(sourceZipPath));
+        return { root: backupRoot, abs: targetAbs };
     }
-
     const localRoot = getLocalStorageRoot();
     const targetAbs = resolveLocalBackupPath(targetBackup, { localStorageRoot: localRoot });
     if (localRoot && targetAbs) {
-        return writeLocalZip(localRoot, targetAbs, fs.createReadStream(sourceZipPath));
+        return { root: localRoot, abs: targetAbs };
+    }
+    return null;
+}
+
+/**
+ * Merges `parent` + `child` straight into `targetBackup`'s directory (`.merge.partial` -> atomic rename)
+ * when on local disk, avoiding any /tmp copy or space bloat. Falls back to /tmp only for WebDAV.
+ */
+async function mergeAndOverwriteBackup(
+    parent: IBackup,
+    child: IBackup,
+    targetBackup: IBackup,
+): Promise<{ mergedSizeBytes: number; mergedManifest: SnapshotManifest }> {
+    const parentManifest = await loadManifest(String(parent._id));
+    const childManifest = await loadManifest(String(child._id));
+    if (!parentManifest || !childManifest) {
+        throw new Error('Cannot delete snapshot because a required snapshot manifest is missing.');
     }
 
-    const buffer = await fsp.readFile(sourceZipPath);
-    if (buffer.length > MAX_WEBDAV_BYTES) {
-        throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
+    const parentMat = await materializeZipPath(parent);
+    const childMat = await materializeZipPath(child);
+    const localTarget = getLocalOverwriteTarget(targetBackup);
+    let tempDir: string | null = null;
+    let partialPath: string;
+
+    if (localTarget) {
+        await assertBackupPathWithinRoot(localTarget.root, localTarget.abs, false);
+        partialPath = `${localTarget.abs}.merge.partial`;
+    } else {
+        tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-out-'));
+        partialPath = path.join(tempDir, 'merged.zip');
     }
-    await serverStorage.uploadFile(targetBackup.path, buffer, true);
-    return buffer.length;
+
+    try {
+        const { sizeBytes, manifest: mergedManifest } = await mergeSnapshotZipFiles(
+            {
+                layer: {
+                    zipPath: parentMat.zipPath,
+                    deleted: parentManifest.deleted,
+                    patched: parentManifest.patched,
+                    entryCount: Object.keys(parentManifest.entries).length,
+                },
+                manifest: parentManifest,
+                isBase: parent.snapshotType === 'base',
+            },
+            {
+                layer: {
+                    zipPath: childMat.zipPath,
+                    deleted: childManifest.deleted,
+                    patched: childManifest.patched,
+                    entryCount: Object.keys(childManifest.entries).length,
+                },
+                manifest: childManifest,
+            },
+            partialPath,
+        );
+
+        if (localTarget) {
+            await fsp.rename(partialPath, localTarget.abs);
+            return { mergedSizeBytes: sizeBytes, mergedManifest };
+        }
+
+        const buffer = await fsp.readFile(partialPath);
+        if (buffer.length > MAX_WEBDAV_BYTES) {
+            throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
+        }
+        await serverStorage.uploadFile(targetBackup.path, buffer, true);
+        return { mergedSizeBytes: buffer.length, mergedManifest };
+    } catch (error) {
+        await fsp.rm(partialPath, { force: true }).catch(() => undefined);
+        throw error;
+    } finally {
+        if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
+        if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
+        if (tempDir) await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
 }
 
 /**
@@ -668,63 +735,23 @@ async function overwriteBackupZip(targetBackup: IBackup, sourceZipPath: string):
  * and deletions applied. Guarantees zero data loss when removing a base or middle snapshot.
  */
 async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<void> {
-    const parentManifest = await loadManifest(String(parent._id));
-    const childManifest = await loadManifest(String(child._id));
-    if (!parentManifest || !childManifest) {
-        throw new Error('Cannot delete snapshot because a required snapshot manifest is missing.');
-    }
+    const { mergedSizeBytes, mergedManifest } = await mergeAndOverwriteBackup(parent, child, child);
+    await saveManifest(String(child._id), mergedManifest);
+    const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
+    const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
 
-    const parentMat = await materializeZipPath(parent);
-    const childMat = await materializeZipPath(child);
-    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-out-'));
-    const tempOut = path.join(tempDir, 'merged.zip');
-
-    try {
-        const { manifest: mergedManifest } = await mergeSnapshotZipFiles(
-            {
-                layer: {
-                    zipPath: parentMat.zipPath,
-                    deleted: parentManifest.deleted,
-                    patched: parentManifest.patched,
-                    entryCount: Object.keys(parentManifest.entries).length,
-                },
-                manifest: parentManifest,
-                isBase: parent.snapshotType === 'base',
+    await Backup.updateOne(
+        { _id: child._id },
+        {
+            $set: {
+                snapshotType: newSnapshotType,
+                parentId: newParentId,
+                sizeBytes: mergedSizeBytes,
+                changedFiles: Object.keys(mergedManifest.entries).length,
+                deletedFiles: mergedManifest.deleted.length,
             },
-            {
-                layer: {
-                    zipPath: childMat.zipPath,
-                    deleted: childManifest.deleted,
-                    patched: childManifest.patched,
-                    entryCount: Object.keys(childManifest.entries).length,
-                },
-                manifest: childManifest,
-            },
-            tempOut,
-        );
-
-        const mergedSizeBytes = await overwriteBackupZip(child, tempOut);
-        await saveManifest(String(child._id), mergedManifest);
-        const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
-        const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
-
-        await Backup.updateOne(
-            { _id: child._id },
-            {
-                $set: {
-                    snapshotType: newSnapshotType,
-                    parentId: newParentId,
-                    sizeBytes: mergedSizeBytes,
-                    changedFiles: Object.keys(mergedManifest.entries).length,
-                    deletedFiles: mergedManifest.deleted.length,
-                },
-            },
-        );
-    } finally {
-        if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
-        if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
-        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+        },
+    );
 }
 
 /**
@@ -732,64 +759,24 @@ async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<vo
  * the parent and re-pointing any later child snapshots to `parent`. Used when manually deleting a manual delta.
  */
 async function mergeChildIntoParent(parent: IBackup, child: IBackup): Promise<void> {
-    const parentManifest = await loadManifest(String(parent._id));
-    const childManifest = await loadManifest(String(child._id));
-    if (!parentManifest || !childManifest) {
-        throw new Error('Cannot delete snapshot because a required snapshot manifest is missing.');
-    }
-
-    const parentMat = await materializeZipPath(parent);
-    const childMat = await materializeZipPath(child);
-    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-fold-'));
-    const tempOut = path.join(tempDir, 'merged.zip');
-
-    try {
-        const { manifest: mergedManifest } = await mergeSnapshotZipFiles(
-            {
-                layer: {
-                    zipPath: parentMat.zipPath,
-                    deleted: parentManifest.deleted,
-                    patched: parentManifest.patched,
-                    entryCount: Object.keys(parentManifest.entries).length,
-                },
-                manifest: parentManifest,
-                isBase: parent.snapshotType === 'base',
+    const { mergedSizeBytes, mergedManifest } = await mergeAndOverwriteBackup(parent, child, parent);
+    await saveManifest(String(parent._id), mergedManifest);
+    await Backup.updateOne(
+        { _id: parent._id },
+        {
+            $set: {
+                sizeBytes: mergedSizeBytes,
+                ...(child.totalSizeBytes !== undefined ? { totalSizeBytes: child.totalSizeBytes } : {}),
+                ...(child.fileCount !== undefined ? { fileCount: child.fileCount } : {}),
+                changedFiles: Object.keys(mergedManifest.entries).length,
+                deletedFiles: mergedManifest.deleted.length,
             },
-            {
-                layer: {
-                    zipPath: childMat.zipPath,
-                    deleted: childManifest.deleted,
-                    patched: childManifest.patched,
-                    entryCount: Object.keys(childManifest.entries).length,
-                },
-                manifest: childManifest,
-            },
-            tempOut,
-        );
-
-        const mergedSizeBytes = await overwriteBackupZip(parent, tempOut);
-        await saveManifest(String(parent._id), mergedManifest);
-        await Backup.updateOne(
-            { _id: parent._id },
-            {
-                $set: {
-                    sizeBytes: mergedSizeBytes,
-                    ...(child.totalSizeBytes !== undefined ? { totalSizeBytes: child.totalSizeBytes } : {}),
-                    ...(child.fileCount !== undefined ? { fileCount: child.fileCount } : {}),
-                    changedFiles: Object.keys(mergedManifest.entries).length,
-                    deletedFiles: mergedManifest.deleted.length,
-                },
-            },
-        );
-        await Backup.updateMany(
-            { serverId: child.serverId, parentId: String(child._id) },
-            { $set: { parentId: String(parent._id) } },
-        );
-    } finally {
-        if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
-        if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
-        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+        },
+    );
+    await Backup.updateMany(
+        { serverId: child.serverId, parentId: String(child._id) },
+        { $set: { parentId: String(parent._id) } },
+    );
 }
 
 /**

@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import yazl from 'yazl';
 import { applyBinaryPatch } from './binaryDiff';
-import { StreamingZipReader } from './zipReader';
+import { StreamingZipReader, StreamingZipWriter } from './zipReader';
 
 export const BINARY_PATCH_SUFFIX = '.mcdp';
 
@@ -375,20 +375,101 @@ export async function createStitchedZipStream(
 
 /**
  * Merges a parent snapshot zip + manifest with its immediate child snapshot zip + manifest into
- * a single zip written at `outZipPath`, returning the merged zip size and manifest.
+ * `outZipPath` using raw-deflate entry copying (no extraction to /tmp, no recompression of untouched files).
  */
 export async function mergeSnapshotZipFiles(
     parent: { layer: SnapshotLayer; manifest: SnapshotManifest; isBase: boolean },
     child: { layer: SnapshotLayer; manifest: SnapshotManifest },
     outZipPath: string,
 ): Promise<{ sizeBytes: number; manifest: SnapshotManifest }> {
-    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-merge-'));
+    const parentReader = parent.layer.entryCount > 0 ? await StreamingZipReader.open(parent.layer.zipPath) : null;
+    const childReader = child.layer.entryCount > 0 ? await StreamingZipReader.open(child.layer.zipPath) : null;
+    const writer = await StreamingZipWriter.open(outZipPath);
+
+    const deletedSet = new Set(child.layer.deleted.map(p => p.replace(/\\/g, '/').replace(/^\/+/, '')));
+    const childPatchedSet = new Set((child.layer.patched ?? []).map(p => p.replace(/\\/g, '/').replace(/^\/+/, '')));
+    const parentPatchedSet = new Set((parent.layer.patched ?? []).map(p => p.replace(/\\/g, '/').replace(/^\/+/, '')));
+    const childPlainNames = new Set(
+        (childReader?.entries ?? [])
+            .filter(entry => !entry.isDirectory)
+            .map(entry => entry.name),
+    );
+    const parentPatchEntries = new Set<string>();
+    for (const rel of parentPatchedSet) {
+        parentPatchEntries.add(`${rel}${BINARY_PATCH_SUFFIX}`);
+    }
+    const childPatchEntries = new Set<string>();
+    for (const rel of childPatchedSet) {
+        childPatchEntries.add(`${rel}${BINARY_PATCH_SUFFIX}`);
+    }
+
     try {
-        await materializeLayersToDir([parent.layer, child.layer], tempDir);
-        const sizeBytes = await writeZipFromDirectory(tempDir, outZipPath);
+        // 1. Copy untouched entries straight from parent.zip (zero inflate/deflate)
+        if (parentReader) {
+            for (const entry of parentReader.entries) {
+                if (entry.isDirectory) continue;
+                // Skip if deleted, overridden by child plain entry, or replaced by child patch
+                if (deletedSet.has(entry.name)) continue;
+                if (childPlainNames.has(entry.name)) continue;
+                if (childPatchedSet.has(entry.name)) continue;
+                // Skip old parent .mcdp patch if child replaces or deletes the target file
+                if (parentPatchEntries.has(entry.name)) {
+                    const baseName = entry.name.slice(0, -BINARY_PATCH_SUFFIX.length);
+                    if (deletedSet.has(baseName) || childPlainNames.has(baseName) || childPatchedSet.has(baseName)) {
+                        continue;
+                    }
+                }
+                await writer.copyRawEntry(parentReader, entry);
+            }
+        }
+
+        // 2. Copy new/overridden plain entries straight from child.zip (zero inflate/deflate)
+        if (childReader) {
+            for (const entry of childReader.entries) {
+                if (entry.isDirectory) continue;
+                if (childPatchEntries.has(entry.name)) continue;
+                await writer.copyRawEntry(childReader, entry);
+            }
+        }
+
+        // 3. Apply any child binary patches (only for files patched relative to parent)
+        const survivingPatched: string[] = [];
+        for (const rel of parentPatchedSet) {
+            if (!deletedSet.has(rel) && !childPlainNames.has(rel) && !childPatchedSet.has(rel)) {
+                survivingPatched.push(rel);
+            }
+        }
+
+        for (const rel of childPatchedSet) {
+            if (!childReader || !parentReader) {
+                throw new Error(`Cannot apply binary patch for "${rel}": missing reader.`);
+            }
+            const patchEntryName = `${rel}${BINARY_PATCH_SUFFIX}`;
+            const patchBuf = await childReader.readEntryBuffer(patchEntryName);
+            if (!patchBuf) {
+                throw new Error(`Missing binary patch entry "${patchEntryName}".`);
+            }
+            const sourceBuf = await parentReader.readEntryBuffer(rel);
+            if (sourceBuf !== null) {
+                const reconstructed = applyBinaryPatch(sourceBuf, patchBuf);
+                await writer.addBuffer(rel, reconstructed);
+            } else if (parentPatchedSet.has(rel)) {
+                // Parent itself held a patch for `rel` (middle delta merge): keep chain? Preserve patch not safe without base -> error loudly
+                throw new Error(`Cannot merge chained binary patches for "${rel}" without base content.`);
+            } else {
+                throw new Error(`Missing source file "${rel}" in parent snapshot for binary patch.`);
+            }
+        }
+
+        const sizeBytes = await writer.finalize();
         const manifest = mergeManifests(parent.manifest, child.manifest, parent.isBase);
+        if (survivingPatched.length > 0) {
+            manifest.patched = survivingPatched;
+        }
         return { sizeBytes, manifest };
-    } finally {
-        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    } catch (error) {
+        await writer.abort();
+        await fsp.rm(outZipPath, { force: true }).catch(() => undefined);
+        throw error;
     }
 }

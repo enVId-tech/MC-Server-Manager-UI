@@ -489,7 +489,20 @@ async function main() {
             'world/region/r.0.0.mca',
         );
         assert.ok(randomAccessReconstructed && randomAccessReconstructed.equals(mcaTarget));
-        console.log('  ✓ engine 1: binary-diff patches, tamper check, random-access ZIP64 reader, and stitched reconstruction');
+
+        // Raw-copy merge of binary-diff base + patched delta (no /tmp extraction, no recompression of untouched files)
+        const bdMergedPath = path.join(snapDir, 'bd-merged.zip');
+        const bdMerged = await mergeSnapshotZipFiles(
+            { layer: { zipPath: bd0Path, deleted: bd0.manifest.deleted, patched: bd0.manifest.patched, entryCount: Object.keys(bd0.manifest.entries).length }, manifest: bd0.manifest, isBase: true },
+            { layer: { zipPath: bd1Path, deleted: bd1.manifest.deleted, patched: bd1.manifest.patched, entryCount: Object.keys(bd1.manifest.entries).length }, manifest: bd1.manifest },
+            bdMergedPath,
+        );
+        const bdMergedZip = new AdmZip(bdMergedPath);
+        assert.deepEqual(bdMergedZip.getEntries().map(e => e.entryName), ['world/region/r.0.0.mca']);
+        assert.ok(bdMergedZip.readFile('world/region/r.0.0.mca')!.equals(mcaTarget));
+        assert.equal(bdMerged.manifest.patched, undefined);
+        assert.deepEqual(bdMerged.manifest.deleted, []);
+        console.log('  ✓ engine 1: binary-diff patches, tamper check, random-access ZIP64 reader, raw-copy merge, and stitched reconstruction');
 
         // Engine 2: Content-defined chunk deduplication
         const slices = chunkBuffer(mcaSource);
