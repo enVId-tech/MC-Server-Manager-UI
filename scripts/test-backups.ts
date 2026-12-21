@@ -17,7 +17,9 @@ async function main() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-test-'));
     process.env.STORAGE_BACKEND = 'local';
     process.env.LOCAL_STORAGE_PATH = root;
-    const { createBackupStream, createSnapshotStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
+    const { createBackupStream, createChunkDedupSnapshot, createSnapshotStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
+    const { applyBinaryPatch, createBinaryPatch, isBinaryPatch } = await import('../lib/server/backups/binaryDiff');
+    const { chunkBuffer, createChunkDedupZipStream, garbageCollectChunks, reconstructFileFromChunks, storeChunk } = await import('../lib/server/backups/chunkStore');
     const {
         cleanSchedules,
         formatScheduleRule,
@@ -92,27 +94,28 @@ async function main() {
     assert.equal(redactKnownSecrets(Buffer.from('a short'), ['short']).toString(), 'a short', 'short values are not treated as secrets');
     assert.equal(redactKnownSecrets(Buffer.from(`x ${SECRET} y`), [SECRET]).toString(), 'x  y');
 
-    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true, scheduleMode: 'interval' as const, schedules: [] };
+    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true, engine: 'file-zip' as const, scheduleMode: 'interval' as const, schedules: [] };
     assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'worlds' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'full' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full', engine: 'chunk-dedup' } }, defaults), { ...defaults, enabled: false, engine: 'chunk-dedup', source: 'off', scope: 'full' });
     assert.deepEqual(
         effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults),
-        { enabled: true, intervalHours: 6, keep: 3, incremental: true, scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'worlds' },
+        { enabled: true, intervalHours: 6, keep: 3, incremental: true, engine: 'file-zip', scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'worlds' },
     );
     assert.deepEqual(
-        effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, { ...defaults, incremental: false }),
-        { enabled: true, intervalHours: 6, keep: 3, incremental: false, scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'full' },
+        effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full', engine: 'binary-diff' } }, { ...defaults, incremental: false }),
+        { enabled: true, intervalHours: 6, keep: 3, incremental: false, engine: 'binary-diff', scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'full' },
     );
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 720);
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).keep, 1);
     assert.equal(cleanPolicy({ mode: 'nope' }), null);
     assert.equal(cleanPolicy({ scope: 'invalid' }), null);
+    assert.equal(cleanPolicy({ engine: 'nope' }), null);
     assert.deepEqual(cleanPolicy({ mode: 'default' }), { mode: 'default', scope: 'worlds' });
-    // Updating scope alone preserves existing schedule; updating mode alone preserves existing scope
+    // Updating scope alone preserves existing schedule & engine; updating mode alone preserves existing scope
     assert.deepEqual(
-        cleanPolicy({ scope: 'full' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'worlds' }),
-        { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full', scheduleMode: 'interval', schedules: [] },
+        cleanPolicy({ scope: 'full' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'worlds', engine: 'binary-diff' }),
+        { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full', engine: 'binary-diff', scheduleMode: 'interval', schedules: [] },
     );
     assert.deepEqual(
         cleanPolicy({ mode: 'off' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full' }),
@@ -415,6 +418,100 @@ async function main() {
         assert.equal(rolled.readAsText('world/new2.dat'), 'new2');
         assert.ok(rolled.readFile('world/region/r.0.0.mca')!.equals(largeRegion));
         console.log('  ✓ incremental snapshots, stitching, empty deltas, and base rollover merge');
+
+        // Engine 1: Binary diffs (MCDP byte-level patches)
+        const crypto = await import('node:crypto');
+        const mcaSource = crypto.randomBytes(256 * 1024);
+        const mcaTarget = Buffer.from(mcaSource);
+        // Modify a single 4 KB Minecraft chunk in the middle
+        crypto.randomBytes(4096).copy(mcaTarget, 100 * 1024);
+        const patch = createBinaryPatch(mcaSource, mcaTarget);
+        assert.ok(isBinaryPatch(patch));
+        assert.ok(patch.length < mcaTarget.length * 0.05, `binary patch should be tiny (<5% of 256 KB), got ${patch.length} bytes`);
+        assert.ok(applyBinaryPatch(mcaSource, patch).equals(mcaTarget));
+
+        // Shifted insertion test
+        const shiftedTarget = Buffer.concat([Buffer.from('PREFIX-INSERTED-LINES\n'.repeat(10)), mcaSource]);
+        const shiftedPatch = createBinaryPatch(mcaSource, shiftedTarget);
+        assert.ok(shiftedPatch.length < shiftedTarget.length * 0.05);
+        assert.ok(applyBinaryPatch(mcaSource, shiftedPatch).equals(shiftedTarget));
+
+        // Tamper detection
+        const badPatch = Buffer.from(patch);
+        badPatch[badPatch.length - 1] ^= 0xff;
+        assert.throws(() => applyBinaryPatch(mcaSource, badPatch), /checksum|size|opcode|bounds/i);
+
+        // End-to-end binary-diff snapshot stream + stitched download
+        const bdSrv = path.join(root, 'minecraft-servers', 'alex', 'bd-srv');
+        await fs.mkdir(path.join(bdSrv, 'world/region'), { recursive: true });
+        await fs.writeFile(path.join(bdSrv, 'server.properties'), 'level-name=world\n');
+        await fs.writeFile(path.join(bdSrv, 'world/region/r.0.0.mca'), mcaSource);
+        const bd0Path = path.join(snapDir, 'bd0.zip');
+        const bd0 = await writeHandleToZip(createSnapshotStream('/minecraft-servers/alex/bd-srv', { scope: 'worlds', engine: 'binary-diff' }), bd0Path);
+
+        // Update 1 chunk in the 256 KB region file (touch mtime +1s so fast-path triggers re-read)
+        await fs.writeFile(path.join(bdSrv, 'world/region/r.0.0.mca'), mcaTarget);
+        const future = new Date(Date.now() + 2000);
+        await fs.utimes(path.join(bdSrv, 'world/region/r.0.0.mca'), future, future);
+        const bd1Path = path.join(snapDir, 'bd1.zip');
+        const bd1 = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/bd-srv', {
+                scope: 'worlds',
+                engine: 'binary-diff',
+                parentEffective: computeEffectiveManifest([bd0.manifest]),
+                getParentFile: async (rel) => rel === 'world/region/r.0.0.mca' ? mcaSource : null,
+            }),
+            bd1Path,
+        );
+        assert.deepEqual(bd1.manifest.patched, ['world/region/r.0.0.mca']);
+        const bd1Zip = new AdmZip(bd1Path);
+        assert.ok(bd1Zip.getEntries().some(e => e.entryName === 'world/region/r.0.0.mca.mcdp'));
+        assert.ok(bd1.size < 16 * 1024, `binary-diff delta zip should be tiny, got ${bd1.size} bytes`);
+
+        const bdStitched = await streamToZip(await createStitchedZipStream([
+            { zipPath: bd0Path, deleted: bd0.manifest.deleted, patched: bd0.manifest.patched, entryCount: Object.keys(bd0.manifest.entries).length },
+            { zipPath: bd1Path, deleted: bd1.manifest.deleted, patched: bd1.manifest.patched, entryCount: Object.keys(bd1.manifest.entries).length },
+        ]));
+        assert.deepEqual(bdStitched.getEntries().map(e => e.entryName), ['world/region/r.0.0.mca']);
+        assert.ok(bdStitched.readFile('world/region/r.0.0.mca')!.equals(mcaTarget));
+        console.log('  ✓ engine 1: binary-diff patches, tamper check, and stitched reconstruction');
+
+        // Engine 2: Content-defined chunk deduplication
+        const slices = chunkBuffer(mcaSource);
+        assert.ok(slices.length > 4);
+        assert.ok(Buffer.concat(slices.map(s => s.data)).equals(mcaSource));
+
+        const dedup1 = await createChunkDedupSnapshot('/minecraft-servers/alex/bd-srv', { scope: 'worlds', location: 'storage' });
+        assert.ok(dedup1.newBytes > 0);
+        // Re-running with identical content writes 0 new bytes (100% deduplicated)
+        const dedupDup = await createChunkDedupSnapshot('/minecraft-servers/alex/bd-srv', { scope: 'worlds', location: 'storage', parentEntries: dedup1.manifest.entries });
+        assert.equal(dedupDup.newBytes, 0);
+
+        // Modify 1 chunk (4 KB) inside the 256 KB region file -> only a tiny fraction stored
+        const mcaTarget2 = Buffer.from(mcaTarget);
+        crypto.randomBytes(4096).copy(mcaTarget2, 160 * 1024);
+        await fs.writeFile(path.join(bdSrv, 'world/region/r.0.0.mca'), mcaTarget2);
+        const future2 = new Date(Date.now() + 4000);
+        await fs.utimes(path.join(bdSrv, 'world/region/r.0.0.mca'), future2, future2);
+
+        const dedup2 = await createChunkDedupSnapshot('/minecraft-servers/alex/bd-srv', { scope: 'worlds', location: 'storage', parentEntries: dedup1.manifest.entries });
+        assert.ok(dedup2.newBytes > 0 && dedup2.newBytes < mcaTarget2.length * 0.25, `chunk-dedup delta should be small, got ${dedup2.newBytes} bytes`);
+
+        // Both snapshots reconstruct cleanly and independently from the shared chunk store
+        const reconstructed1 = await reconstructFileFromChunks('storage', dedup1.manifest.entries['world/region/r.0.0.mca'].chunks!);
+        assert.ok(reconstructed1.equals(mcaTarget));
+        const dedupZip = await streamToZip(createChunkDedupZipStream('storage', dedup2.manifest.entries));
+        assert.ok(dedupZip.readFile('world/region/r.0.0.mca')!.equals(mcaTarget2));
+
+        // GC removes only unreferenced chunks (extra orphan chunk deleted, referenced kept)
+        const orphanHash = crypto.createHash('sha256').update(Buffer.from('orphan-chunk')).digest('hex');
+        await storeChunk('storage', orphanHash, Buffer.from('orphan-chunk'));
+        const referenced = new Set<string>(dedup2.manifest.entries['world/region/r.0.0.mca'].chunks!);
+        const gcRemoved = await garbageCollectChunks('storage', referenced);
+        assert.ok(gcRemoved >= 1);
+        const stillWorks = await reconstructFileFromChunks('storage', dedup2.manifest.entries['world/region/r.0.0.mca'].chunks!);
+        assert.ok(stillWorks.equals(mcaTarget2));
+        console.log('  ✓ engine 2: chunk deduplication, zero-byte duplicate, reconstruction, and GC');
     } finally {
         await fs.rm(snapDir, { recursive: true, force: true });
     }

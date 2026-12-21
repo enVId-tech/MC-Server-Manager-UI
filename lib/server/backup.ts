@@ -6,11 +6,15 @@ import YAML from 'yaml';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
 import { isHiddenFromUsers, sanitizeForBackup } from '@/lib/server/accessPolicy';
 import {
+    BINARY_PATCH_SUFFIX,
     SMALL_FILE_HASH_BYTES,
     hashBuffer,
     type SnapshotFileEntry,
     type SnapshotManifest,
 } from '@/lib/server/backups/snapshots';
+import { createPatchIfSmaller } from '@/lib/server/backups/binaryDiff';
+import { chunkBuffer, storeChunk } from '@/lib/server/backups/chunkStore';
+import type { BackupLocation } from '@/lib/server/backups/paths';
 
 export type BackupScope = 'worlds' | 'full';
 
@@ -230,6 +234,10 @@ async function getSourceFileMtime(virtualPath: string, lastmod?: string): Promis
 export interface SnapshotStreamOptions extends BackupOptions {
     /** Effective file map of the parent snapshot. When omitted or null, creates a full base snapshot. */
     parentEffective?: Record<string, SnapshotFileEntry> | null;
+    /** Use 'binary-diff' to store modified files as MCDP binary patches when smaller than the whole file. */
+    engine?: 'file-zip' | 'binary-diff';
+    /** Lookup callback returning the previous snapshot's bytes for a relative path (used by 'binary-diff'). */
+    getParentFile?: (relPath: string) => Promise<Buffer | null>;
 }
 
 export interface SnapshotStreamHandle {
@@ -240,8 +248,8 @@ export interface SnapshotStreamHandle {
 
 /**
  * Streams a snapshot zip (either a full base or an incremental delta containing only files added or changed
- * since `parentEffective`). Files >= SMALL_FILE_HASH_BYTES with matching (size, mtimeMs) are skipped without
- * re-reading or re-compressing. Small files are always SHA-256 hashed so same-millisecond updates are caught.
+ * since `parentEffective`). When `engine === 'binary-diff'`, modified files are stored as compact binary
+ * patches (`<path>.mcdp`) whenever the patch is smaller than the full file.
  */
 export function createSnapshotStream(base: string, options: SnapshotStreamOptions = {}): SnapshotStreamHandle {
     const zip = new yazl.ZipFile();
@@ -249,6 +257,7 @@ export function createSnapshotStream(base: string, options: SnapshotStreamOption
     const raw = options.raw === true;
     const secrets = options.secrets ?? [];
     const parentEffective = options.parentEffective ?? null;
+    const useBinaryDiff = options.engine === 'binary-diff' && parentEffective !== null && typeof options.getParentFile === 'function';
     let closed = false;
 
     out.once('close', () => { closed = true; });
@@ -266,6 +275,7 @@ export function createSnapshotStream(base: string, options: SnapshotStreamOption
 
     void (async () => {
         const entries: Record<string, SnapshotFileEntry> = {};
+        const patched: string[] = [];
         const seen = new Set<string>();
         try {
             const roots = options.scope === 'worlds'
@@ -333,7 +343,22 @@ export function createSnapshotStream(base: string, options: SnapshotStreamOption
                     if (closed || out.destroyed) {
                         throw new Error('Snapshot stream was closed before finishing.');
                     }
-                    zip.addBuffer(data, file.rel, { compress: true });
+
+                    let storedBuffer = data;
+                    let zipEntryName = file.rel;
+                    if (useBinaryDiff && prev) {
+                        const parentData = await options.getParentFile!(file.rel).catch(() => null);
+                        if (parentData) {
+                            const patch = createPatchIfSmaller(parentData, data);
+                            if (patch) {
+                                storedBuffer = patch;
+                                zipEntryName = `${file.rel}${BINARY_PATCH_SUFFIX}`;
+                                patched.push(file.rel);
+                            }
+                        }
+                    }
+
+                    zip.addBuffer(storedBuffer, zipEntryName, { compress: true });
                     await waitForDrainOrClose(out);
                 }
             }
@@ -347,7 +372,7 @@ export function createSnapshotStream(base: string, options: SnapshotStreamOption
             if (!closed && !out.destroyed) {
                 zip.end();
             }
-            resolveManifest({ entries, deleted });
+            resolveManifest({ entries, deleted, ...(patched.length > 0 ? { patched } : {}) });
         } catch (error) {
             rejectManifest(error);
             if (!out.destroyed) out.destroy(error as Error);
@@ -355,6 +380,129 @@ export function createSnapshotStream(base: string, options: SnapshotStreamOption
     })();
 
     return { stream: out, manifestPromise };
+}
+
+export interface ChunkDedupSnapshotResult {
+    manifest: SnapshotManifest;
+    newBytes: number;
+    totalSizeBytes: number;
+    fileCount: number;
+    changedFiles: number;
+    deletedFiles: number;
+}
+
+/**
+ * Captures a content-defined chunk deduplication snapshot into the shared chunk store.
+ * Every returned manifest entry carries the full ordered list of chunk SHA-256 hashes for that file,
+ * so each snapshot is independently restorable with no fragile delta chain.
+ */
+export async function createChunkDedupSnapshot(
+    base: string,
+    options: {
+        raw?: boolean;
+        scope?: BackupScope;
+        secrets?: string[];
+        location: BackupLocation;
+        parentEntries?: Record<string, SnapshotFileEntry> | null;
+    },
+): Promise<ChunkDedupSnapshotResult> {
+    const raw = options.raw === true;
+    const secrets = options.secrets ?? [];
+    const parentEntries = options.parentEntries ?? null;
+    const entries: Record<string, SnapshotFileEntry> = {};
+    const seen = new Set<string>();
+    let newBytes = 0;
+    let totalSizeBytes = 0;
+    let changedFiles = 0;
+
+    const roots = options.scope === 'worlds'
+        ? await findWorldFolders(base)
+        : [''];
+
+    if (options.scope === 'worlds' && roots.length === 0) {
+        throw new Error('No world folders were found in this server. Start the server once to generate a world, or enable full-server backups for this server.');
+    }
+
+    for (const root of roots) {
+        for await (const file of walk(base, raw, root)) {
+            const fullVirtualPath = `${base}/${file.rel}`;
+            const mtimeMs = await getSourceFileMtime(fullVirtualPath, file.lastmod);
+            const prev = parentEntries?.[file.rel];
+
+            // Fast path: unchanged large file — reuse parent's chunk list without reading disk
+            if (
+                prev &&
+                Array.isArray(prev.chunks) &&
+                file.size >= SMALL_FILE_HASH_BYTES &&
+                prev.size === file.size &&
+                mtimeMs > 0 &&
+                Math.abs(prev.mtimeMs - mtimeMs) < 1
+            ) {
+                entries[file.rel] = prev;
+                seen.add(file.rel);
+                totalSizeBytes += prev.size;
+                continue;
+            }
+
+            let rawData: Buffer;
+            try {
+                rawData = await serverStorage.getFileContents(fullVirtualPath);
+            } catch (error) {
+                if (prev && Array.isArray(prev.chunks)) {
+                    entries[file.rel] = prev;
+                    seen.add(file.rel);
+                    totalSizeBytes += prev.size;
+                }
+                console.warn(`[backup] skipping unreadable file ${file.rel}:`, error instanceof Error ? error.message : error);
+                continue;
+            }
+
+            const rawSize = rawData.length;
+            const hash = hashBuffer(rawData);
+
+            let data: Buffer = rawData;
+            if (!raw) {
+                const cleaned = sanitizeForBackup(`/${file.rel}`, rawData);
+                if (cleaned === null) continue;
+                if (cleaned) data = cleaned;
+                if (secrets.length > 0 && rawSize <= MAX_SCANNED_BYTES && TEXT_FILE.test(file.rel)) {
+                    data = redactKnownSecrets(data, secrets);
+                }
+            }
+
+            seen.add(file.rel);
+
+            // Content unchanged even though mtime differed or file was small
+            if (prev && Array.isArray(prev.chunks) && prev.size === rawSize && prev.hash === hash) {
+                entries[file.rel] = { size: rawSize, mtimeMs, hash, chunks: prev.chunks };
+                totalSizeBytes += rawSize;
+                continue;
+            }
+
+            const slices = chunkBuffer(data);
+            const chunkHashes: string[] = [];
+            for (const slice of slices) {
+                newBytes += await storeChunk(options.location, slice.hash, slice.data);
+                chunkHashes.push(slice.hash);
+            }
+            entries[file.rel] = { size: rawSize, mtimeMs, hash, chunks: chunkHashes };
+            totalSizeBytes += rawSize;
+            changedFiles += 1;
+        }
+    }
+
+    const deletedFiles = parentEntries
+        ? Object.keys(parentEntries).filter(rel => !seen.has(rel)).length
+        : 0;
+
+    return {
+        manifest: { entries, deleted: [] },
+        newBytes,
+        totalSizeBytes,
+        fileCount: Object.keys(entries).length,
+        changedFiles,
+        deletedFiles,
+    };
 }
 
 function waitForDrainOrClose(stream: PassThrough): Promise<void> {

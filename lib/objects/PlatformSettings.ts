@@ -38,6 +38,8 @@ export interface IPlatformSettings extends pkg.Document {
     backupKeep: number;
     /** Store backups as incremental snapshots (default true) or standalone full zips (false) */
     backupIncremental: boolean;
+    /** Global default incremental backup engine: 'binary-diff' (1), 'chunk-dedup' (2), or 'file-zip' (3, default) */
+    backupEngine: 'binary-diff' | 'chunk-dedup' | 'file-zip';
     /** Default backup scheduling mode: fixed interval in hours or specific dates/times */
     backupScheduleMode: 'interval' | 'schedules';
     /** Specific times and dates for automatic backups when backupScheduleMode is 'schedules' */
@@ -76,6 +78,7 @@ const PlatformSettingsSchema = new pkg.Schema({
     backupIntervalHours: { type: Number, default: 24, min: 1, max: 720 },
     backupKeep: { type: Number, default: 7, min: 1, max: 100 },
     backupIncremental: { type: Boolean, default: true },
+    backupEngine: { type: String, enum: ['binary-diff', 'chunk-dedup', 'file-zip'], default: 'file-zip' },
     backupScheduleMode: { type: String, enum: ['interval', 'schedules'], default: 'interval' },
     backupSchedules: { type: [pkg.Schema.Types.Mixed], default: [] },
     ignoredImportKeys: { type: [String], default: [] },

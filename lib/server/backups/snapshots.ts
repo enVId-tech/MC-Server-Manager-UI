@@ -6,8 +6,11 @@ import path from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import extractZip from 'extract-zip';
+import AdmZip from 'adm-zip';
 import yazl from 'yazl';
+import { applyBinaryPatch } from './binaryDiff';
+
+export const BINARY_PATCH_SUFFIX = '.mcdp';
 
 /**
  * Files smaller than this threshold are always SHA-256 hashed during incremental snapshot scans
@@ -20,6 +23,8 @@ export interface SnapshotFileEntry {
     size: number;
     mtimeMs: number;
     hash: string;
+    /** Ordered SHA-256 chunk hashes when stored with the chunk-dedup engine */
+    chunks?: string[];
 }
 
 export interface SnapshotManifest {
@@ -27,6 +32,8 @@ export interface SnapshotManifest {
     entries: Record<string, SnapshotFileEntry>;
     /** Relative POSIX paths removed relative to the parent snapshot (always empty for a base snapshot) */
     deleted: string[];
+    /** Relative POSIX paths stored as binary patches (`<path>.mcdp`) inside a binary-diff delta zip */
+    patched?: string[];
 }
 
 export interface SnapshotNode {
@@ -40,6 +47,8 @@ export interface SnapshotLayer {
     zipPath: string;
     /** Paths deleted by this layer relative to the previous layer */
     deleted: string[];
+    /** Relative POSIX paths stored as `<path>.mcdp` binary patches inside zipPath */
+    patched?: string[];
     /** Number of file entries expected inside zipPath (0 skips extraction) */
     entryCount: number;
 }
@@ -87,6 +96,7 @@ export function deserializeManifest(data: Buffer): SnapshotManifest {
     return {
         entries: parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : {},
         deleted: Array.isArray(parsed.deleted) ? parsed.deleted.filter((item): item is string => typeof item === 'string') : [],
+        ...(Array.isArray(parsed.patched) ? { patched: parsed.patched.filter((item): item is string => typeof item === 'string') } : {}),
     };
 }
 
@@ -194,7 +204,19 @@ function resolveWithinDir(root: string, relPath: string): string | null {
     return absolute.startsWith(prefix) ? absolute : null;
 }
 
-/** Applies a sequence of snapshot layers into `destDir`, deleting removed paths and overlaying changed zips in order. */
+/** Extracts a zip archive safely into `destDir`, rejecting zip-slip traversal entries. */
+async function extractZipSafely(zipPath: string, destDir: string): Promise<void> {
+    const zip = new AdmZip(zipPath);
+    for (const entry of zip.getEntries()) {
+        if (entry.isDirectory) continue;
+        const targetPath = resolveWithinDir(destDir, entry.entryName);
+        if (!targetPath) continue;
+        await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+        await fsp.writeFile(targetPath, entry.getData());
+    }
+}
+
+/** Applies a sequence of snapshot layers into `destDir`, deleting removed paths, extracting zips, and applying binary patches in order. */
 export async function materializeLayersToDir(layers: SnapshotLayer[], destDir: string): Promise<void> {
     await fsp.mkdir(destDir, { recursive: true });
     for (const layer of layers) {
@@ -205,7 +227,21 @@ export async function materializeLayersToDir(layers: SnapshotLayer[], destDir: s
             }
         }
         if (layer.entryCount > 0) {
-            await extractZip(layer.zipPath, { dir: destDir });
+            await extractZipSafely(layer.zipPath, destDir);
+        }
+        if (layer.patched && layer.patched.length > 0) {
+            for (const rel of layer.patched) {
+                const targetPath = resolveWithinDir(destDir, rel);
+                const patchPath = resolveWithinDir(destDir, `${rel}${BINARY_PATCH_SUFFIX}`);
+                if (!targetPath || !patchPath) {
+                    throw new Error(`Invalid binary patch path: ${rel}`);
+                }
+                const sourceData = await fsp.readFile(targetPath);
+                const patchData = await fsp.readFile(patchPath);
+                const reconstructed = applyBinaryPatch(sourceData, patchData);
+                await fsp.writeFile(targetPath, reconstructed);
+                await fsp.rm(patchPath, { force: true }).catch(() => undefined);
+            }
         }
     }
 }

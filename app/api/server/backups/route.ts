@@ -5,7 +5,7 @@ import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
 import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
-import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeScope } from '@/lib/server/backups/settings';
+import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeEngine, normalizeScope } from '@/lib/server/backups/settings';
 import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
@@ -56,6 +56,7 @@ export async function GET(request: NextRequest) {
                     intervalHours: server.backupPolicy?.intervalHours,
                     keep: server.backupPolicy?.keep,
                     scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds',
+                    engine: server.backupPolicy?.engine ?? 'default',
                     scheduleMode: server.backupPolicy?.scheduleMode === 'schedules' ? 'schedules' : 'interval',
                     schedules: server.backupPolicy?.schedules ?? [],
                 },
@@ -66,6 +67,7 @@ export async function GET(request: NextRequest) {
                 kind: item.kind,
                 scope: item.scope === 'worlds' ? 'worlds' : 'full',
                 snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+                engine: (item.engine ?? 'file-zip') as 'binary-diff' | 'chunk-dedup' | 'file-zip',
                 fileName: item.fileName,
                 sizeBytes: item.sizeBytes,
                 totalSizeBytes: item.totalSizeBytes ?? null,
@@ -121,7 +123,18 @@ export async function POST(request: NextRequest) {
             if (hasRunMode && !snapshotModeOverride) {
                 return NextResponse.json({ message: 'Backup type must be incremental, base, or full.' }, { status: 400 });
             }
-            const backup = await createServerBackup(server, 'manual', scopeOverride ?? undefined, snapshotModeOverride ?? undefined);
+            const hasEngine = body.engine !== undefined && body.engine !== null && body.engine !== '' && body.engine !== 'default';
+            const engineOverride = hasEngine ? normalizeEngine(body.engine) : undefined;
+            if (hasEngine && !engineOverride) {
+                return NextResponse.json({ message: 'Backup engine must be binary-diff, chunk-dedup, or file-zip.' }, { status: 400 });
+            }
+            const backup = await createServerBackup(
+                server,
+                'manual',
+                scopeOverride ?? undefined,
+                snapshotModeOverride ?? undefined,
+                engineOverride ?? undefined,
+            );
             return NextResponse.json({
                 success: true,
                 backup: {
@@ -129,6 +142,7 @@ export async function POST(request: NextRequest) {
                     kind: backup.kind,
                     scope: backup.scope === 'worlds' ? 'worlds' : 'full',
                     snapshotType: (backup.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+                    engine: (backup.engine ?? 'file-zip') as 'binary-diff' | 'chunk-dedup' | 'file-zip',
                     fileName: backup.fileName,
                     sizeBytes: backup.sizeBytes,
                     totalSizeBytes: backup.totalSizeBytes ?? null,

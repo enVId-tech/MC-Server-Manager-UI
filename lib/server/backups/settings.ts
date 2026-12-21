@@ -3,12 +3,23 @@ import PlatformSettings from '@/lib/objects/PlatformSettings';
 import type { IServer } from '@/lib/objects/Server';
 import { cleanSchedules, type BackupScheduleMode, type BackupScheduleRule } from './schedule';
 
+export type BackupEngine = 'binary-diff' | 'chunk-dedup' | 'file-zip';
+export type ServerBackupEngineSetting = 'default' | BackupEngine;
+
+export const BACKUP_ENGINE_LABELS: Record<BackupEngine, string> = {
+    'binary-diff': '1. Binary diffs (byte-level patches)',
+    'chunk-dedup': '2. Chunk deduplication (content-defined blocks)',
+    'file-zip': '3. File-level incremental zips',
+};
+
 export interface BackupDefaults {
     enabled: boolean;
     intervalHours: number;
     keep: number;
     /** Use incremental snapshots (default true) or save each backup wholly as a standalone zip (false) */
     incremental: boolean;
+    /** Default incremental snapshot engine: 'binary-diff' (1), 'chunk-dedup' (2), or 'file-zip' (3) */
+    engine: BackupEngine;
     /** Whether default automatic backups use fixed hour intervals or specific times/dates */
     scheduleMode: BackupScheduleMode;
     /** Specific schedule rules used when scheduleMode === 'schedules' */
@@ -22,6 +33,7 @@ const FALLBACK: BackupDefaults = {
     intervalHours: 24,
     keep: 7,
     incremental: true,
+    engine: 'file-zip',
     scheduleMode: 'interval',
     schedules: [],
 };
@@ -40,17 +52,28 @@ function normalizeScheduleMode(value: unknown): BackupScheduleMode | null {
     return null;
 }
 
+export function normalizeEngine(value: unknown): BackupEngine | null {
+    if (value === 'binary-diff' || value === 'chunk-dedup' || value === 'file-zip') return value;
+    return null;
+}
+
+export function normalizeServerEngine(value: unknown): ServerBackupEngineSetting | null {
+    if (value === 'default') return 'default';
+    return normalizeEngine(value);
+}
+
 /** The backup rules every server follows unless an administrator gave it its own */
 export async function getBackupDefaults(): Promise<BackupDefaults> {
     await dbConnect();
     const settings = await PlatformSettings.findOne(
         { key: 'platform' },
-        'backupEnabled backupIntervalHours backupKeep backupIncremental backupScheduleMode backupSchedules',
+        'backupEnabled backupIntervalHours backupKeep backupIncremental backupEngine backupScheduleMode backupSchedules',
     ).lean<{
         backupEnabled?: boolean;
         backupIntervalHours?: number;
         backupKeep?: number;
         backupIncremental?: boolean;
+        backupEngine?: BackupEngine;
         backupScheduleMode?: BackupScheduleMode;
         backupSchedules?: BackupScheduleRule[];
     }>();
@@ -59,6 +82,7 @@ export async function getBackupDefaults(): Promise<BackupDefaults> {
         intervalHours: settings?.backupIntervalHours ?? FALLBACK.intervalHours,
         keep: settings?.backupKeep ?? FALLBACK.keep,
         incremental: settings?.backupIncremental ?? FALLBACK.incremental,
+        engine: normalizeEngine(settings?.backupEngine) ?? FALLBACK.engine,
         scheduleMode: settings?.backupScheduleMode === 'schedules' ? 'schedules' : 'interval',
         schedules: cleanSchedules(settings?.backupSchedules) ?? [],
     };
@@ -70,6 +94,7 @@ export async function setBackupDefaults(
         intervalHours: unknown;
         keep: unknown;
         incremental: unknown;
+        engine: unknown;
         scheduleMode: unknown;
         schedules: unknown;
     }>,
@@ -80,6 +105,11 @@ export async function setBackupDefaults(
     if (update.intervalHours !== undefined) set.backupIntervalHours = clamp(update.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, FALLBACK.intervalHours);
     if (update.keep !== undefined) set.backupKeep = clamp(update.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, FALLBACK.keep);
     if (update.incremental !== undefined) set.backupIncremental = toBoolean(update.incremental);
+    if (update.engine !== undefined) {
+        const engine = normalizeEngine(update.engine);
+        if (!engine) throw new Error('Backup engine must be binary-diff, chunk-dedup, or file-zip.');
+        set.backupEngine = engine;
+    }
     if (update.scheduleMode !== undefined) {
         const mode = normalizeScheduleMode(update.scheduleMode);
         if (mode) set.backupScheduleMode = mode;
@@ -111,12 +141,14 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
     const policy = server.backupPolicy;
     const scope: BackupScope = policy?.scope === 'full' ? 'full' : 'worlds';
     const incremental = defaults.incremental;
+    const engine: BackupEngine = normalizeEngine(policy?.engine) ?? defaults.engine;
     if (policy?.mode === 'off') {
         return {
             enabled: false,
             intervalHours: defaults.intervalHours,
             keep: defaults.keep,
             incremental,
+            engine,
             scheduleMode: defaults.scheduleMode,
             schedules: defaults.schedules,
             source: 'off',
@@ -130,26 +162,39 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
             intervalHours: clamp(policy.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, defaults.intervalHours),
             keep: clamp(policy.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, defaults.keep),
             incremental,
+            engine,
             scheduleMode,
             schedules: cleanSchedules(policy.schedules) ?? [],
             source: 'custom',
             scope,
         };
     }
-    return { ...defaults, source: 'default', scope };
+    return { ...defaults, engine, source: 'default', scope };
 }
 
-/** Normalises a policy sent by an administrator. Preserves omitted fields from `existing` when toggling scope or schedule independently. */
+/** Normalises a policy sent by an administrator. Preserves omitted fields from `existing` when toggling scope, engine, or schedule independently. */
 export function cleanPolicy(
-    input: { mode?: unknown; intervalHours?: unknown; keep?: unknown; scope?: unknown; scheduleMode?: unknown; schedules?: unknown },
+    input: {
+        mode?: unknown;
+        intervalHours?: unknown;
+        keep?: unknown;
+        scope?: unknown;
+        engine?: unknown;
+        scheduleMode?: unknown;
+        schedules?: unknown;
+    },
     existing?: IServer['backupPolicy'],
 ): NonNullable<IServer['backupPolicy']> | null {
     const hasScope = input.scope !== undefined;
     const parsedScope = hasScope ? normalizeScope(input.scope) : null;
     if (hasScope && !parsedScope) return null;
 
+    const hasEngine = input.engine !== undefined;
+    const parsedEngine = hasEngine ? normalizeServerEngine(input.engine) : null;
+    if (hasEngine && !parsedEngine) return null;
+
     const hasScheduleMode = input.scheduleMode !== undefined;
-    const parsedScheduleMode = hasScheduleMode ? normalizeScheduleMode(input.scheduleMode) : null;
+    const parsedScheduleMode = hasScheduleMode ? normalizeScheduleMode(updateValue(input.scheduleMode)) : null;
     if (hasScheduleMode && !parsedScheduleMode) return null;
 
     const hasSchedules = input.schedules !== undefined;
@@ -157,10 +202,11 @@ export function cleanPolicy(
     if (hasSchedules && !parsedSchedules) return null;
 
     const scope: BackupScope = parsedScope ?? (existing?.scope === 'full' ? 'full' : 'worlds');
+    const engine: ServerBackupEngineSetting = parsedEngine ?? (normalizeServerEngine(existing?.engine) ?? 'default');
     const mode = input.mode ?? existing?.mode ?? 'default';
 
     if (mode === 'default' || mode === 'off') {
-        return { mode, scope };
+        return { mode, scope, ...(engine !== 'default' ? { engine } : {}) };
     }
     if (mode !== 'custom') return null;
 
@@ -172,7 +218,12 @@ export function cleanPolicy(
         intervalHours: clamp(input.intervalHours ?? existing?.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, 24),
         keep: clamp(input.keep ?? existing?.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, 7),
         scope,
+        ...(engine !== 'default' ? { engine } : {}),
         scheduleMode,
         schedules,
     };
+}
+
+function updateValue(value: unknown): unknown {
+    return value;
 }

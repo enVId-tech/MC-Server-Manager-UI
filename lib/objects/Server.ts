@@ -20,6 +20,7 @@ export interface IServer extends pkg.Document {
         intervalHours?: number;
         keep?: number;
         scope?: 'worlds' | 'full';
+        engine?: 'default' | 'binary-diff' | 'chunk-dedup' | 'file-zip';
         scheduleMode?: 'interval' | 'schedules';
         schedules?: Array<{
             time: string;

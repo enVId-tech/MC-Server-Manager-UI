@@ -10,7 +10,8 @@ import BackupManifest from '@/lib/objects/BackupManifest';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
-import { createBackupStream, createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
+import { createBackupStream, createChunkDedupSnapshot, createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
+import { createChunkDedupZipStream, garbageCollectChunks } from './chunkStore';
 import { getContainerName } from '@/lib/server/containerNames';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
@@ -30,6 +31,7 @@ import {
     createStitchedZipStream,
     deserializeManifest,
     extractBinaryBuffer,
+    materializeLayersToDir,
     mergeSnapshotZipFiles,
     resolveChain,
     serializeManifest,
@@ -39,7 +41,7 @@ import {
     type SnapshotManifest,
 } from './snapshots';
 import { getLatestScheduledOccurrence } from './schedule';
-import { effectivePolicy, getBackupDefaults } from './settings';
+import { effectivePolicy, getBackupDefaults, type BackupEngine } from './settings';
 
 /** Most that is held in memory when the storage is WebDAV, which cannot be written as a stream */
 const MAX_WEBDAV_BYTES = 1024 * 1024 * 1024;
@@ -214,13 +216,43 @@ export interface BackupDownload {
     contentLength?: number;
 }
 
+/** Garbage-collects unreferenced chunks in `location` by checking all remaining chunk-dedup manifests there. */
+async function gcChunksForLocation(location: BackupLocation): Promise<void> {
+    const remaining = await Backup.find({ engine: 'chunk-dedup' }, '_id location').lean<Array<{ _id: unknown; location?: BackupLocation }>>();
+    const referenced = new Set<string>();
+    for (const item of remaining) {
+        if ((item.location ?? 'storage') !== location) continue;
+        const manifest = await loadManifest(String(item._id)).catch(() => null);
+        if (!manifest) continue;
+        for (const meta of Object.values(manifest.entries)) {
+            if (Array.isArray(meta.chunks)) {
+                for (const hash of meta.chunks) referenced.add(hash);
+            }
+        }
+    }
+    await garbageCollectChunks(location, referenced).catch(error => {
+        console.warn('[backups] chunk GC warning:', error instanceof Error ? error.message : error);
+    });
+}
+
 /**
- * Opens a complete downloadable zip for any backup.
- * Base and legacy full backups stream directly from storage with Content-Length.
- * Incremental delta snapshots stitch together their chain `[base, ..., target]` into a single downloadable zip.
+ * Opens a complete downloadable zip for any backup, regardless of which engine stored it:
+ *   - 'chunk-dedup': streams files directly from the content-addressed chunk store
+ *   - 'file-zip' / 'binary-diff' delta: stitches chain `[base, ..., target]` (applying any MCDP patches)
+ *   - 'base' / legacy 'full': streams the standalone zip directly with Content-Length
  */
 export async function openBackupDownload(backup: IBackup): Promise<BackupDownload> {
     await dbConnect();
+
+    if (backup.engine === 'chunk-dedup') {
+        const manifest = await loadManifest(String(backup._id));
+        if (!manifest) throw new Error('Snapshot manifest is missing.');
+        const location: BackupLocation = backup.location === 'custom' ? 'custom' : 'storage';
+        return {
+            stream: createChunkDedupZipStream(location, manifest.entries),
+        };
+    }
+
     if (backup.snapshotType !== 'delta') {
         return {
             stream: await readBackup(backup),
@@ -258,6 +290,7 @@ export async function openBackupDownload(backup: IBackup): Promise<BackupDownloa
             layers.push({
                 zipPath: mat.zipPath,
                 deleted: manifest.deleted,
+                patched: manifest.patched,
                 entryCount: Object.keys(manifest.entries).length,
             });
         }
@@ -269,22 +302,27 @@ export async function openBackupDownload(backup: IBackup): Promise<BackupDownloa
     }
 }
 
-/** Finds the latest valid snapshot chain tail for `(serverId, scope, location)` to base the next delta on. */
+/** Finds the latest valid snapshot chain tail for `(serverId, scope, location, engine)` to base the next delta on. */
 async function findLatestSnapshotParent(
     serverId: string,
     scope: BackupScope,
     location: BackupLocation,
-): Promise<{ parent: IBackup; effective: Record<string, SnapshotFileEntry> } | null> {
+    engine: 'file-zip' | 'binary-diff',
+): Promise<{ parent: IBackup; effective: Record<string, SnapshotFileEntry>; chain: IBackup[]; manifests: SnapshotManifest[] } | null> {
     const candidates = await Backup.find({ serverId, scope }).sort({ createdAt: -1 });
 
     // Only chain snapshots stored on the same root (custom BACKUP_PATH vs default storage)
     const compatible = candidates.filter(item => (item.location ?? 'storage') === location);
     if (compatible.length === 0) return null;
 
-    // If the newest backup was a standalone whole backup (incremental toggled off), start a fresh base chain
-    if ((compatible[0].snapshotType ?? 'full') === 'full') return null;
+    // Start a fresh base chain if the newest backup used a different engine or standalone full mode
+    const newestEngine = compatible[0].engine ?? 'file-zip';
+    if ((compatible[0].snapshotType ?? 'full') === 'full' || newestEngine !== engine) return null;
 
-    const snapshotCandidates = compatible.filter(item => item.snapshotType === 'base' || item.snapshotType === 'delta');
+    const snapshotCandidates = compatible.filter(
+        item => (item.snapshotType === 'base' || item.snapshotType === 'delta') && (item.engine ?? 'file-zip') === engine,
+    );
+    const byId = new Map(snapshotCandidates.map(item => [String(item._id), item]));
     const nodes = snapshotCandidates.map(item => ({
         id: String(item._id),
         snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
@@ -293,21 +331,26 @@ async function findLatestSnapshotParent(
 
     for (const candidate of snapshotCandidates) {
         try {
-            const chain = resolveChain(nodes, String(candidate._id));
+            const chainNodes = resolveChain(nodes, String(candidate._id));
+            const chainDocs: IBackup[] = [];
             const manifests: SnapshotManifest[] = [];
             let complete = true;
-            for (const node of chain) {
+            for (const node of chainNodes) {
+                const doc = byId.get(node.id);
                 const manifest = await loadManifest(node.id);
-                if (!manifest) {
+                if (!doc || !manifest) {
                     complete = false;
                     break;
                 }
+                chainDocs.push(doc);
                 manifests.push(manifest);
             }
             if (!complete) continue;
             return {
                 parent: candidate,
                 effective: computeEffectiveManifest(manifests),
+                chain: chainDocs,
+                manifests,
             };
         } catch (error) {
             console.warn(`[backups] skipping snapshot chain ending at ${candidate._id}:`, error instanceof Error ? error.message : error);
@@ -315,6 +358,18 @@ async function findLatestSnapshotParent(
     }
 
     return null;
+}
+
+/** Finds the latest chunk-dedup snapshot entries for `(serverId, scope, location)` to skip unchanged files quickly. */
+async function findLatestChunkDedupEntries(
+    serverId: string,
+    scope: BackupScope,
+    location: BackupLocation,
+): Promise<Record<string, SnapshotFileEntry> | null> {
+    const latest = await Backup.findOne({ serverId, scope, engine: 'chunk-dedup' }).sort({ createdAt: -1 });
+    if (!latest || (latest.location ?? 'storage') !== location) return null;
+    const manifest = await loadManifest(String(latest._id)).catch(() => null);
+    return manifest?.entries ?? null;
 }
 
 /** Secrets that must not be in any backup: the forwarding secrets of the proxies and the server's RCON password */
@@ -365,6 +420,7 @@ export async function createServerBackup(
     kind: 'auto' | 'manual',
     scopeOverride?: BackupScope,
     snapshotModeOverride?: BackupRunMode,
+    engineOverride?: BackupEngine,
 ): Promise<IBackup> {
     await dbConnect();
     if (running.has(server.uniqueId)) throw new Error('A backup of this server is already running.');
@@ -374,7 +430,9 @@ export async function createServerBackup(
         const base = getServerFolderPath(server, server.email);
         if (!(await serverStorage.exists(base))) throw new Error('The server folder was not found.');
 
-        const scope: BackupScope = scopeOverride ?? (server.backupPolicy?.scope === 'full' ? 'full' : 'worlds');
+        const defaults = await getBackupDefaults();
+        const policy = effectivePolicy(server, defaults);
+        const scope: BackupScope = scopeOverride ?? policy.scope;
         if (scope === 'worlds') {
             const worlds = await findWorldFolders(base);
             if (worlds.length === 0) {
@@ -386,8 +444,8 @@ export async function createServerBackup(
         const fileName = `${safeName}-${scope === 'worlds' ? 'worlds-' : ''}${stamp(started)}.zip`;
         const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
-        const defaults = await getBackupDefaults();
         const runMode: BackupRunMode = snapshotModeOverride ?? (defaults.incremental ? 'incremental' : 'full');
+        const activeEngine: BackupEngine = engineOverride ?? policy.engine;
         const secrets = await collectSecrets(server);
 
         if (runMode === 'full') {
@@ -407,6 +465,7 @@ export async function createServerBackup(
                 kind,
                 scope,
                 snapshotType: 'full',
+                engine: 'file-zip',
                 parentId: null,
                 fileName,
                 path: target.path,
@@ -417,10 +476,102 @@ export async function createServerBackup(
             return record;
         }
 
+        // Engine 2: Content-defined chunk deduplication
+        if (activeEngine === 'chunk-dedup') {
+            const parentEntries = runMode === 'incremental'
+                ? await findLatestChunkDedupEntries(server.uniqueId, scope, target.location)
+                : null;
+            const resume = await pauseSaving(server);
+            let result;
+            try {
+                result = await createChunkDedupSnapshot(base, {
+                    scope,
+                    secrets,
+                    location: target.location,
+                    parentEntries,
+                });
+            } finally {
+                await resume();
+            }
+
+            const snapshotType = parentEntries ? 'delta' : 'base';
+            const record = await Backup.create({
+                serverId: server.uniqueId,
+                serverName: server.serverName,
+                ownerEmail: server.email,
+                kind,
+                scope,
+                snapshotType,
+                engine: 'chunk-dedup',
+                parentId: null,
+                fileName,
+                path: `dedup://${stamp(started)}-${kind}`,
+                location: target.location,
+                sizeBytes: result.newBytes,
+                totalSizeBytes: result.totalSizeBytes,
+                fileCount: result.fileCount,
+                changedFiles: result.changedFiles,
+                deletedFiles: result.deletedFiles,
+            });
+
+            try {
+                await saveManifest(String(record._id), result.manifest);
+            } catch (error) {
+                await Backup.deleteOne({ _id: record._id }).catch(() => undefined);
+                throw error;
+            }
+
+            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
+            return record;
+        }
+
+        // Engine 1 ('binary-diff') and Engine 3 ('file-zip')
         const parentInfo = runMode === 'incremental'
-            ? await findLatestSnapshotParent(server.uniqueId, scope, target.location)
+            ? await findLatestSnapshotParent(server.uniqueId, scope, target.location, activeEngine)
             : null;
         const snapshotType = parentInfo ? 'delta' : 'base';
+
+        // Materialize parent chain only when creating a binary-diff delta
+        let parentMaterializeDir: string | null = null;
+        const parentLayerCleanups: Array<() => Promise<void>> = [];
+        const cleanupParentTemp = async () => {
+            for (const fn of parentLayerCleanups) await fn().catch(() => undefined);
+            if (parentMaterializeDir) {
+                await fsp.rm(parentMaterializeDir, { recursive: true, force: true }).catch(() => undefined);
+                parentMaterializeDir = null;
+            }
+        };
+
+        let getParentFile: ((relPath: string) => Promise<Buffer | null>) | undefined;
+        if (activeEngine === 'binary-diff' && parentInfo) {
+            try {
+                const layers: SnapshotLayer[] = [];
+                for (let i = 0; i < parentInfo.chain.length; i += 1) {
+                    const mat = await materializeZipPath(parentInfo.chain[i]);
+                    if (mat.cleanup) parentLayerCleanups.push(mat.cleanup);
+                    layers.push({
+                        zipPath: mat.zipPath,
+                        deleted: parentInfo.manifests[i].deleted,
+                        patched: parentInfo.manifests[i].patched,
+                        entryCount: Object.keys(parentInfo.manifests[i].entries).length,
+                    });
+                }
+                parentMaterializeDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-base-'));
+                await materializeLayersToDir(layers, parentMaterializeDir);
+                const resolvedParentDir = path.resolve(parentMaterializeDir);
+                const prefix = resolvedParentDir.endsWith(path.sep) ? resolvedParentDir : resolvedParentDir + path.sep;
+                getParentFile = async (relPath: string) => {
+                    const parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+                    if (parts.includes('..')) return null;
+                    const abs = path.resolve(resolvedParentDir, ...parts);
+                    if (!abs.startsWith(prefix)) return null;
+                    return fsp.readFile(abs).catch(() => null);
+                };
+            } catch (error) {
+                await cleanupParentTemp();
+                console.warn('[backups] could not materialize parent for binary-diff, storing full files in delta:', error instanceof Error ? error.message : error);
+            }
+        }
 
         const resume = await pauseSaving(server);
         let sizeBytes: number;
@@ -429,9 +580,10 @@ export async function createServerBackup(
             const handle = createSnapshotStream(base, {
                 secrets,
                 scope,
+                engine: activeEngine,
                 parentEffective: parentInfo?.effective ?? null,
+                getParentFile,
             });
-            // Prevent unhandled rejection if writeZip throws before manifestPromise is awaited
             handle.manifestPromise.catch(() => undefined);
             const [written, resolvedManifest] = await Promise.all([
                 writeZip(target, handle.stream),
@@ -441,6 +593,7 @@ export async function createServerBackup(
             manifest = resolvedManifest;
         } finally {
             await resume();
+            await cleanupParentTemp();
         }
 
         const effective = parentInfo
@@ -460,6 +613,7 @@ export async function createServerBackup(
             kind,
             scope,
             snapshotType,
+            engine: activeEngine,
             parentId: parentInfo ? String(parentInfo.parent._id) : null,
             fileName,
             path: target.path,
@@ -542,6 +696,7 @@ async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<vo
                 layer: {
                     zipPath: parentMat.zipPath,
                     deleted: parentManifest.deleted,
+                    patched: parentManifest.patched,
                     entryCount: Object.keys(parentManifest.entries).length,
                 },
                 manifest: parentManifest,
@@ -551,6 +706,7 @@ async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<vo
                 layer: {
                     zipPath: childMat.zipPath,
                     deleted: childManifest.deleted,
+                    patched: childManifest.patched,
                     entryCount: Object.keys(childManifest.entries).length,
                 },
                 manifest: childManifest,
@@ -604,6 +760,7 @@ async function mergeChildIntoParent(parent: IBackup, child: IBackup): Promise<vo
                 layer: {
                     zipPath: parentMat.zipPath,
                     deleted: parentManifest.deleted,
+                    patched: parentManifest.patched,
                     entryCount: Object.keys(parentManifest.entries).length,
                 },
                 manifest: parentManifest,
@@ -613,6 +770,7 @@ async function mergeChildIntoParent(parent: IBackup, child: IBackup): Promise<vo
                 layer: {
                     zipPath: childMat.zipPath,
                     deleted: childManifest.deleted,
+                    patched: childManifest.patched,
                     entryCount: Object.keys(childManifest.entries).length,
                 },
                 manifest: childManifest,
@@ -656,6 +814,15 @@ export async function deleteBackup(backup: IBackup, options?: { foldIntoParent?:
     await dbConnect();
     const id = String(backup._id);
 
+    // Chunk-dedup snapshots are self-contained: delete record + manifest and GC unreferenced chunks
+    if (backup.engine === 'chunk-dedup') {
+        const location: BackupLocation = backup.location === 'custom' ? 'custom' : 'storage';
+        await deleteManifest(id);
+        await Backup.deleteOne({ _id: backup._id });
+        await gcChunksForLocation(location);
+        return;
+    }
+
     if (options?.foldIntoParent && backup.snapshotType === 'delta' && backup.parentId) {
         const parent = await Backup.findOne({ _id: backup.parentId, serverId: backup.serverId });
         if (parent && (parent.snapshotType === 'base' || parent.snapshotType === 'delta')) {
@@ -684,10 +851,18 @@ export async function deleteAllBackups(serverId: string): Promise<number> {
     await dbConnect();
     const all = await Backup.find({ serverId });
     const hadStorageBackup = all.some(item => item.location !== 'custom');
+    const chunkLocations = new Set<BackupLocation>();
     for (const backup of all) {
-        await deleteBackupFile(backup).catch(() => undefined);
+        if (backup.engine === 'chunk-dedup') {
+            chunkLocations.add(backup.location === 'custom' ? 'custom' : 'storage');
+        } else {
+            await deleteBackupFile(backup).catch(() => undefined);
+        }
         await deleteManifest(String(backup._id)).catch(() => undefined);
         await Backup.deleteOne({ _id: backup._id });
+    }
+    for (const location of chunkLocations) {
+        await gcChunksForLocation(location);
     }
 
     // Only delete the per-server directory when structured folders are enabled; never remove a shared flat folder

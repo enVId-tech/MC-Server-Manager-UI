@@ -1,6 +1,7 @@
 import pkg from 'mongoose';
 
 export type BackupSnapshotType = 'base' | 'delta' | 'full';
+export type BackupEngineType = 'binary-diff' | 'chunk-dedup' | 'file-zip';
 
 /** One backup zip of a server. The file itself is in the storage, see lib/server/backups/service.ts */
 export interface IBackup extends pkg.Document {
@@ -20,6 +21,8 @@ export interface IBackup extends pkg.Document {
      *  - 'full': legacy standalone zip created before incremental snapshots
      */
     snapshotType?: BackupSnapshotType;
+    /** Storage engine used to persist this backup */
+    engine?: BackupEngineType;
     /** Stringified _id of the parent snapshot when snapshotType is 'delta' */
     parentId?: string | null;
     fileName: string;
@@ -47,6 +50,7 @@ const BackupSchema = new pkg.Schema({
     kind: { type: String, enum: ['auto', 'manual'], default: 'auto' },
     scope: { type: String, enum: ['worlds', 'full'], default: 'full' },
     snapshotType: { type: String, enum: ['base', 'delta', 'full'], default: 'full' },
+    engine: { type: String, enum: ['binary-diff', 'chunk-dedup', 'file-zip'], default: 'file-zip' },
     parentId: { type: String, default: null, index: true },
     fileName: { type: String, required: true },
     path: { type: String, required: true },
