@@ -10,7 +10,7 @@ Open a server and choose the **Backups** tab.
 - The list of backups with their date, scope (**Worlds only** or **Full server**), size, and whether they were made automatically or by an administrator.
 - A **Download** button on every backup. The download is a zip of the backed-up folders.
 
-For **regular users**, the tab has no settings: users cannot change the schedule, change backup scope, make a backup by hand, or delete one. **Administrators** see full backup controls right inside the server's **Backups** tab as well as in **Admin → Backups**, and can trigger manual backups or change settings for any server at any time—even when that server's automatic backup job is turned off. The **Backup** button on the server page still downloads the server as it is right now.
+For **regular users**, the tab is download-only: users cannot change the schedule, change backup scope, make a backup by hand, or delete backups. On the server's **Backups** tab, only **Download** is shown for each backup (no delete button). **Administrators** see schedule, scope, and **Back up now** controls inside the server's **Backups** tab and full controls (including **Delete**) in **Admin → Backups**, and can trigger manual backups or change settings for any server at any time—even when that server's automatic backup job is turned off. The **Backup** button on the server page still downloads the server as it is right now.
 
 ## What is included (worlds only by default)
 
