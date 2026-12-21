@@ -4,7 +4,7 @@ import Backup from '@/lib/objects/Backup';
 import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
-import { cleanPolicy, effectivePolicy, getBackupDefaults } from '@/lib/server/backups/settings';
+import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeScope } from '@/lib/server/backups/settings';
 import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
@@ -44,8 +44,8 @@ export async function GET(request: NextRequest) {
             lastBackupAt: server.lastBackupAt ?? null,
             // Why a backup failed can mention paths and hosts, so only administrators read it
             lastBackupError: user.isAdmin ? server.lastBackupError ?? null : null,
-            ...(user.isAdmin ? { rawPolicy: server.backupPolicy ?? { mode: 'default' }, defaults } : {}),
-            backups: backups.map(item => ({ id: String(item._id), kind: item.kind, fileName: item.fileName, sizeBytes: item.sizeBytes, createdAt: item.createdAt })),
+            ...(user.isAdmin ? { rawPolicy: { mode: server.backupPolicy?.mode ?? 'default', intervalHours: server.backupPolicy?.intervalHours, keep: server.backupPolicy?.keep, scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds' }, defaults } : {}),
+            backups: backups.map(item => ({ id: String(item._id), kind: item.kind, scope: item.scope === 'worlds' ? 'worlds' : 'full', fileName: item.fileName, sizeBytes: item.sizeBytes, createdAt: item.createdAt })),
         });
     } catch (error) {
         console.error('Backups list error:', error);
@@ -55,8 +55,8 @@ export async function GET(request: NextRequest) {
 
 /**
  * POST /api/server/backups  administrators only
- *   { uniqueId, action: 'create' }                                   make a backup now
- *   { uniqueId, action: 'policy', mode, intervalHours?, keep? }      mode is default, custom or off
+ *   { uniqueId, action: 'create', scope? }                                  make a backup now (regardless of schedule)
+ *   { uniqueId, action: 'policy', mode?, intervalHours?, keep?, scope? }    mode is default, custom or off; scope is worlds or full
  */
 export async function POST(request: NextRequest) {
     try {
@@ -68,8 +68,8 @@ export async function POST(request: NextRequest) {
         if (denied) return denied;
 
         if (body.action === 'policy') {
-            const policy = cleanPolicy(body);
-            if (!policy) return NextResponse.json({ message: 'The mode must be default, custom or off.' }, { status: 400 });
+            const policy = cleanPolicy(body, server.backupPolicy);
+            if (!policy) return NextResponse.json({ message: 'Invalid backup policy. Mode must be default, custom or off, and scope must be worlds or full.' }, { status: 400 });
             await Server.updateOne({ _id: server._id }, { $set: { backupPolicy: policy } });
             const defaults = await getBackupDefaults();
             const applied = effectivePolicy({ backupPolicy: policy }, defaults);
@@ -78,8 +78,23 @@ export async function POST(request: NextRequest) {
         }
 
         if (body.action === 'create') {
-            const backup = await createServerBackup(server, 'manual');
-            return NextResponse.json({ success: true, backup: { id: String(backup._id), kind: backup.kind, fileName: backup.fileName, sizeBytes: backup.sizeBytes, createdAt: backup.createdAt } });
+            const hasScope = body.scope !== undefined && body.scope !== null && body.scope !== '';
+            const scopeOverride = hasScope ? normalizeScope(body.scope) : undefined;
+            if (hasScope && !scopeOverride) {
+                return NextResponse.json({ message: 'Scope must be worlds or full.' }, { status: 400 });
+            }
+            const backup = await createServerBackup(server, 'manual', scopeOverride ?? undefined);
+            return NextResponse.json({
+                success: true,
+                backup: {
+                    id: String(backup._id),
+                    kind: backup.kind,
+                    scope: backup.scope === 'worlds' ? 'worlds' : 'full',
+                    fileName: backup.fileName,
+                    sizeBytes: backup.sizeBytes,
+                    createdAt: backup.createdAt,
+                },
+            });
         }
 
         return NextResponse.json({ message: 'Unknown action.' }, { status: 400 });

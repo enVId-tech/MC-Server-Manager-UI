@@ -12,9 +12,10 @@ export interface IServer extends pkg.Document {
     transition?: { action: 'starting' | 'stopping'; at: Date };
     /**
      * Automatic backups of this server. 'default' follows the platform setting, 'custom' uses its own interval and
-     * number of copies, 'off' turns them off. Only administrators change it
+     * number of copies, 'off' turns them off. `scope` defaults to 'worlds' (worlds and dimensions only); admins can
+     * enable 'full' per server. Only administrators change it
      */
-    backupPolicy?: { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number };
+    backupPolicy?: { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: 'worlds' | 'full' };
     /** When the last backup, automatic or by hand, finished */
     lastBackupAt?: Date;
     /** Why the last automatic backup failed. Cleared by the next one that works */

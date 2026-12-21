@@ -34,7 +34,12 @@ export async function GET(request: NextRequest) {
             serverName: server.serverName,
             owner: server.email,
             policy: effectivePolicy(server, defaults),
-            rawPolicy: server.backupPolicy ?? { mode: 'default' },
+            rawPolicy: {
+                mode: server.backupPolicy?.mode ?? 'default',
+                ...(server.backupPolicy?.intervalHours !== undefined ? { intervalHours: server.backupPolicy.intervalHours } : {}),
+                ...(server.backupPolicy?.keep !== undefined ? { keep: server.backupPolicy.keep } : {}),
+                scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds',
+            },
             lastBackupAt: server.lastBackupAt ?? null,
             lastBackupError: server.lastBackupError ?? null,
             running: isBackupRunning(server.uniqueId),

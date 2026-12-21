@@ -9,6 +9,8 @@ export interface IBackup extends pkg.Document {
     ownerEmail: string;
     /** 'auto' by the schedule, 'manual' made by an administrator */
     kind: 'auto' | 'manual';
+    /** What this backup contains: 'worlds' (worlds & dimensions only) or 'full' (entire server) */
+    scope?: 'worlds' | 'full';
     fileName: string;
     /** Storage path of the zip (relative to BACKUP_PATH when location is 'custom', otherwise virtual storage path) */
     path: string;
@@ -23,6 +25,7 @@ const BackupSchema = new pkg.Schema({
     serverName: { type: String, required: true },
     ownerEmail: { type: String, required: true },
     kind: { type: String, enum: ['auto', 'manual'], default: 'auto' },
+    scope: { type: String, enum: ['worlds', 'full'], default: 'full' },
     fileName: { type: String, required: true },
     path: { type: String, required: true },
     location: { type: String, enum: ['storage', 'custom'], default: 'storage' },

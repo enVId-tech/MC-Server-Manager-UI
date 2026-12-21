@@ -8,7 +8,7 @@ import Backup, { type IBackup } from '@/lib/objects/Backup';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
-import { createBackupStream } from '@/lib/server/backup';
+import { createBackupStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
 import { getContainerName } from '@/lib/server/containerNames';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
@@ -144,8 +144,11 @@ async function pauseSaving(server: IServer): Promise<() => Promise<void>> {
     }
 }
 
-/** Makes a backup of a server and records it. The zip never holds proxy secrets, see lib/server/backup.ts */
-export async function createServerBackup(server: IServer, kind: 'auto' | 'manual'): Promise<IBackup> {
+/**
+ * Makes a backup of a server and records it. Defaults to world-and-dimension backups unless the server has
+ * full-server backups enabled by an administrator (or `scopeOverride` is passed). The zip never holds proxy secrets.
+ */
+export async function createServerBackup(server: IServer, kind: 'auto' | 'manual', scopeOverride?: BackupScope): Promise<IBackup> {
     await dbConnect();
     if (running.has(server.uniqueId)) throw new Error('A backup of this server is already running.');
     running.add(server.uniqueId);
@@ -154,15 +157,23 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
         const base = getServerFolderPath(server, server.email);
         if (!(await serverStorage.exists(base))) throw new Error('The server folder was not found.');
 
+        const scope: BackupScope = scopeOverride ?? (server.backupPolicy?.scope === 'full' ? 'full' : 'worlds');
+        if (scope === 'worlds') {
+            const worlds = await findWorldFolders(base);
+            if (worlds.length === 0) {
+                throw new Error('No world folders were found in this server. Start the server once to generate a world, or enable full-server backups for this server.');
+            }
+        }
+
         const safeName = server.serverName.replace(/[^\w.-]+/g, '_') || 'server';
-        const fileName = `${safeName}-${stamp(started)}.zip`;
+        const fileName = `${safeName}-${scope === 'worlds' ? 'worlds-' : ''}${stamp(started)}.zip`;
         const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
         const secrets = await collectSecrets(server);
         const resume = await pauseSaving(server);
         let sizeBytes: number;
         try {
-            sizeBytes = await writeZip(target, createBackupStream(base, { secrets }));
+            sizeBytes = await writeZip(target, createBackupStream(base, { secrets, scope }));
         } finally {
             await resume();
         }
@@ -172,6 +183,7 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
             serverName: server.serverName,
             ownerEmail: server.email,
             kind,
+            scope,
             fileName,
             path: target.path,
             location: target.location,

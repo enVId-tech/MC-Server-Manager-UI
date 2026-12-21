@@ -17,7 +17,7 @@ async function main() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-test-'));
     process.env.STORAGE_BACKEND = 'local';
     process.env.LOCAL_STORAGE_PATH = root;
-    const { createBackupStream, redactKnownSecrets } = await import('../lib/server/backup');
+    const { createBackupStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
     const { effectivePolicy, cleanPolicy } = await import('../lib/server/backups/settings');
     const {
         assertBackupPathWithinRoot,
@@ -75,14 +75,91 @@ async function main() {
     assert.equal(redactKnownSecrets(Buffer.from(`x ${SECRET} y`), [SECRET]).toString(), 'x  y');
 
     const defaults = { enabled: true, intervalHours: 24, keep: 7 };
-    assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default' });
-    assert.equal(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults).enabled, false);
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults), { enabled: true, intervalHours: 6, keep: 3, source: 'custom' });
+    assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default', scope: 'worlds' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'worlds' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'full' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults), { enabled: true, intervalHours: 6, keep: 3, source: 'custom', scope: 'worlds' });
+    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, defaults), { enabled: true, intervalHours: 6, keep: 3, source: 'custom', scope: 'full' });
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 720);
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).keep, 1);
     assert.equal(cleanPolicy({ mode: 'nope' }), null);
-    assert.deepEqual(cleanPolicy({ mode: 'default' }), { mode: 'default' });
-    console.log('  ✓ backup rules');
+    assert.equal(cleanPolicy({ scope: 'invalid' }), null);
+    assert.deepEqual(cleanPolicy({ mode: 'default' }), { mode: 'default', scope: 'worlds' });
+    // Updating scope alone preserves existing schedule; updating mode alone preserves existing scope
+    assert.deepEqual(
+        cleanPolicy({ scope: 'full' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'worlds' }),
+        { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full' },
+    );
+    assert.deepEqual(
+        cleanPolicy({ mode: 'off' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full' }),
+        { mode: 'off', scope: 'full' },
+    );
+    console.log('  ✓ backup rules and per-server scope');
+
+    // World-only backup tests (worlds + dimensions only, including Bukkit splits, custom level-name, MC 26.1+ dimensions, world-container, and extra worlds)
+    const worldServer = path.join(root, 'minecraft-servers', 'alex', 'worlds-test');
+    const writeW = async (rel: string, content: string | Buffer) => {
+        await fs.mkdir(path.dirname(path.join(worldServer, rel)), { recursive: true });
+        await fs.writeFile(path.join(worldServer, rel), content);
+    };
+    await writeW('server.properties', 'level-name=survival\nmotd=hi\n');
+    await writeW('bukkit.yml', 'settings:\n  world-container: worlds\n');
+    await writeW('plugins/TestPlugin.jar', 'jar');
+    await writeW('mods/TestMod.jar', 'jar');
+    await writeW('config/paper-global.yml', 'test: true\n');
+    await writeW('backups/old.zip', 'ignore me');
+    await writeW('survival/level.dat', 'overworld');
+    await writeW('survival/region/r.0.0.mca', 'chunks');
+    await writeW('survival/DIM-1/region/r.0.0.mca', 'vanilla nether');
+    await writeW('survival/dimensions/mod/aether/region/r.0.0.mca', 'modded dim');
+    await writeW('survival/session.lock', 'lock');
+    await writeW('survival_nether/level.dat', 'bukkit nether');
+    await writeW('survival_nether/DIM-1/region/r.0.0.mca', 'nether chunks');
+    await writeW('survival_the_end/level.dat', 'bukkit end');
+    await writeW('survival_the_end/DIM1/region/r.0.0.mca', 'end chunks');
+    await writeW('creative/level.dat', 'extra world');
+    await writeW('worlds/skyblock/level.dat', 'container world');
+
+    const discovered = await findWorldFolders('/minecraft-servers/alex/worlds-test');
+    assert.deepEqual(discovered, ['creative', 'survival', 'survival_nether', 'survival_the_end', 'worlds/skyblock']);
+
+    const worldChunks: Buffer[] = [];
+    for await (const chunk of createBackupStream('/minecraft-servers/alex/worlds-test', { scope: 'worlds', secrets: [SECRET, RCON] })) {
+        worldChunks.push(Buffer.from(chunk as Buffer));
+    }
+    const worldZip = new AdmZip(Buffer.concat(worldChunks));
+    const worldNames = worldZip.getEntries().map(entry => entry.entryName).sort();
+    for (const expected of [
+        'creative/level.dat',
+        'survival/DIM-1/region/r.0.0.mca',
+        'survival/dimensions/mod/aether/region/r.0.0.mca',
+        'survival/level.dat',
+        'survival/region/r.0.0.mca',
+        'survival_nether/DIM-1/region/r.0.0.mca',
+        'survival_nether/level.dat',
+        'survival_the_end/DIM1/region/r.0.0.mca',
+        'survival_the_end/level.dat',
+        'worlds/skyblock/level.dat',
+    ]) {
+        assert.ok(worldNames.includes(expected), `${expected} is included in world-only backup`);
+    }
+    for (const excluded of ['server.properties', 'bukkit.yml', 'plugins/TestPlugin.jar', 'mods/TestMod.jar', 'config/paper-global.yml', 'backups/old.zip', 'survival/session.lock']) {
+        assert.ok(!worldNames.includes(excluded), `${excluded} is excluded from world-only backup`);
+    }
+
+    // Server with no world folders fails cleanly on worlds-only backup
+    const emptyServer = path.join(root, 'minecraft-servers', 'alex', 'empty-server');
+    await fs.mkdir(emptyServer, { recursive: true });
+    await fs.writeFile(path.join(emptyServer, 'server.properties'), 'motd=empty\n');
+    await assert.rejects(
+        async () => {
+            for await (const _chunk of createBackupStream('/minecraft-servers/alex/empty-server', { scope: 'worlds' })) {
+                void _chunk;
+            }
+        },
+        /No world folders were found/i,
+    );
+    console.log('  ✓ world-only backup discovery and scoping');
 
     // Backup directory & structure preservation tests
     const customRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-custom-root-'));
