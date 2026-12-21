@@ -6,9 +6,9 @@ import path from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import AdmZip from 'adm-zip';
 import yazl from 'yazl';
 import { applyBinaryPatch } from './binaryDiff';
+import { StreamingZipReader } from './zipReader';
 
 export const BINARY_PATCH_SUFFIX = '.mcdp';
 
@@ -204,16 +204,57 @@ function resolveWithinDir(root: string, relPath: string): string | null {
     return absolute.startsWith(prefix) ? absolute : null;
 }
 
-/** Extracts a zip archive safely into `destDir`, rejecting zip-slip traversal entries. */
+/**
+ * Streams all entries from a zip archive (including > 2 GiB / ZIP64 files) safely into `destDir`,
+ * rejecting zip-slip traversal entries.
+ */
 async function extractZipSafely(zipPath: string, destDir: string): Promise<void> {
-    const zip = new AdmZip(zipPath);
-    for (const entry of zip.getEntries()) {
+    const reader = await StreamingZipReader.open(zipPath);
+    for (const entry of reader.entries) {
         if (entry.isDirectory) continue;
-        const targetPath = resolveWithinDir(destDir, entry.entryName);
+        const targetPath = resolveWithinDir(destDir, entry.name);
         if (!targetPath) continue;
-        await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-        await fsp.writeFile(targetPath, entry.getData());
+        await reader.extractEntryToFile(entry, targetPath);
     }
+}
+
+/**
+ * Reconstructs a single file directly from an ordered snapshot chain of `StreamingZipReader`s
+ * without extracting the rest of the archive to disk. Handles deletions and MCDP binary patches.
+ */
+export async function readFileFromChain(
+    readers: StreamingZipReader[],
+    layers: Array<{ deleted: string[]; patched?: string[] }>,
+    relPath: string,
+): Promise<Buffer | null> {
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    let current: Buffer | null = null;
+
+    for (let i = 0; i < readers.length; i += 1) {
+        const reader = readers[i];
+        const layer = layers[i];
+        if (layer.deleted.includes(normalized)) {
+            current = null;
+        }
+        const isPatched = Boolean(layer.patched && layer.patched.includes(normalized));
+        if (isPatched) {
+            if (!current) {
+                throw new Error(`Missing base content for binary patch "${normalized}".`);
+            }
+            const patchBuf = await reader.readEntryBuffer(`${normalized}${BINARY_PATCH_SUFFIX}`);
+            if (!patchBuf) {
+                throw new Error(`Missing binary patch "${normalized}${BINARY_PATCH_SUFFIX}".`);
+            }
+            current = applyBinaryPatch(current, patchBuf);
+        } else {
+            const fullBuf = await reader.readEntryBuffer(normalized);
+            if (fullBuf !== null) {
+                current = fullBuf;
+            }
+        }
+    }
+
+    return current;
 }
 
 /** Applies a sequence of snapshot layers into `destDir`, deleting removed paths, extracting zips, and applying binary patches in order. */

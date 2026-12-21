@@ -36,9 +36,11 @@ async function main() {
         findChildSnapshot,
         mergeManifests,
         mergeSnapshotZipFiles,
+        readFileFromChain,
         resolveChain,
         serializeManifest,
     } = await import('../lib/server/backups/snapshots');
+    const { StreamingZipReader } = await import('../lib/server/backups/zipReader');
     const {
         assertBackupPathWithinRoot,
         buildBackupTarget,
@@ -474,7 +476,20 @@ async function main() {
         ]));
         assert.deepEqual(bdStitched.getEntries().map(e => e.entryName), ['world/region/r.0.0.mca']);
         assert.ok(bdStitched.readFile('world/region/r.0.0.mca')!.equals(mcaTarget));
-        console.log('  ✓ engine 1: binary-diff patches, tamper check, and stitched reconstruction');
+
+        // Direct random-access readFileFromChain (used on > 2 GiB base zips without extracting to /tmp)
+        const r0 = await StreamingZipReader.open(bd0Path);
+        const r1 = await StreamingZipReader.open(bd1Path);
+        const randomAccessReconstructed = await readFileFromChain(
+            [r0, r1],
+            [
+                { deleted: bd0.manifest.deleted, patched: bd0.manifest.patched },
+                { deleted: bd1.manifest.deleted, patched: bd1.manifest.patched },
+            ],
+            'world/region/r.0.0.mca',
+        );
+        assert.ok(randomAccessReconstructed && randomAccessReconstructed.equals(mcaTarget));
+        console.log('  ✓ engine 1: binary-diff patches, tamper check, random-access ZIP64 reader, and stitched reconstruction');
 
         // Engine 2: Content-defined chunk deduplication
         const slices = chunkBuffer(mcaSource);

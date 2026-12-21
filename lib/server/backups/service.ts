@@ -31,8 +31,8 @@ import {
     createStitchedZipStream,
     deserializeManifest,
     extractBinaryBuffer,
-    materializeLayersToDir,
     mergeSnapshotZipFiles,
+    readFileFromChain,
     resolveChain,
     serializeManifest,
     summarizeEffectiveManifest,
@@ -40,6 +40,7 @@ import {
     type SnapshotLayer,
     type SnapshotManifest,
 } from './snapshots';
+import { StreamingZipReader } from './zipReader';
 import { getLatestScheduledOccurrence } from './schedule';
 import { effectivePolicy, getBackupDefaults, type BackupEngine } from './settings';
 
@@ -531,45 +532,33 @@ export async function createServerBackup(
             : null;
         const snapshotType = parentInfo ? 'delta' : 'base';
 
-        // Materialize parent chain only when creating a binary-diff delta
-        let parentMaterializeDir: string | null = null;
+        // Open parent chain Central Directories directly (zero full extraction, works on > 2 GiB / ZIP64 archives)
         const parentLayerCleanups: Array<() => Promise<void>> = [];
         const cleanupParentTemp = async () => {
             for (const fn of parentLayerCleanups) await fn().catch(() => undefined);
-            if (parentMaterializeDir) {
-                await fsp.rm(parentMaterializeDir, { recursive: true, force: true }).catch(() => undefined);
-                parentMaterializeDir = null;
-            }
+            parentLayerCleanups.length = 0;
         };
 
         let getParentFile: ((relPath: string) => Promise<Buffer | null>) | undefined;
         if (activeEngine === 'binary-diff' && parentInfo) {
             try {
-                const layers: SnapshotLayer[] = [];
+                const readers: StreamingZipReader[] = [];
+                const layerMeta: Array<{ deleted: string[]; patched?: string[] }> = [];
                 for (let i = 0; i < parentInfo.chain.length; i += 1) {
                     const mat = await materializeZipPath(parentInfo.chain[i]);
                     if (mat.cleanup) parentLayerCleanups.push(mat.cleanup);
-                    layers.push({
-                        zipPath: mat.zipPath,
+                    readers.push(await StreamingZipReader.open(mat.zipPath));
+                    layerMeta.push({
                         deleted: parentInfo.manifests[i].deleted,
                         patched: parentInfo.manifests[i].patched,
-                        entryCount: Object.keys(parentInfo.manifests[i].entries).length,
                     });
                 }
-                parentMaterializeDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-base-'));
-                await materializeLayersToDir(layers, parentMaterializeDir);
-                const resolvedParentDir = path.resolve(parentMaterializeDir);
-                const prefix = resolvedParentDir.endsWith(path.sep) ? resolvedParentDir : resolvedParentDir + path.sep;
                 getParentFile = async (relPath: string) => {
-                    const parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
-                    if (parts.includes('..')) return null;
-                    const abs = path.resolve(resolvedParentDir, ...parts);
-                    if (!abs.startsWith(prefix)) return null;
-                    return fsp.readFile(abs).catch(() => null);
+                    return readFileFromChain(readers, layerMeta, relPath);
                 };
             } catch (error) {
                 await cleanupParentTemp();
-                console.warn('[backups] could not materialize parent for binary-diff, storing full files in delta:', error instanceof Error ? error.message : error);
+                console.warn('[backups] could not open parent chain for binary-diff, storing full files in delta:', error instanceof Error ? error.message : error);
             }
         }
 
