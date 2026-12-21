@@ -45,7 +45,19 @@ export async function GET(request: NextRequest) {
             // Why a backup failed can mention paths and hosts, so only administrators read it
             lastBackupError: user.isAdmin ? server.lastBackupError ?? null : null,
             ...(user.isAdmin ? { rawPolicy: { mode: server.backupPolicy?.mode ?? 'default', intervalHours: server.backupPolicy?.intervalHours, keep: server.backupPolicy?.keep, scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds' }, defaults } : {}),
-            backups: backups.map(item => ({ id: String(item._id), kind: item.kind, scope: item.scope === 'worlds' ? 'worlds' : 'full', fileName: item.fileName, sizeBytes: item.sizeBytes, createdAt: item.createdAt })),
+            backups: backups.map(item => ({
+                id: String(item._id),
+                kind: item.kind,
+                scope: item.scope === 'worlds' ? 'worlds' : 'full',
+                snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+                fileName: item.fileName,
+                sizeBytes: item.sizeBytes,
+                totalSizeBytes: item.totalSizeBytes ?? null,
+                fileCount: item.fileCount ?? null,
+                changedFiles: item.changedFiles ?? null,
+                deletedFiles: item.deletedFiles ?? null,
+                createdAt: item.createdAt,
+            })),
         });
     } catch (error) {
         console.error('Backups list error:', error);
@@ -90,8 +102,13 @@ export async function POST(request: NextRequest) {
                     id: String(backup._id),
                     kind: backup.kind,
                     scope: backup.scope === 'worlds' ? 'worlds' : 'full',
+                    snapshotType: (backup.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
                     fileName: backup.fileName,
                     sizeBytes: backup.sizeBytes,
+                    totalSizeBytes: backup.totalSizeBytes ?? null,
+                    fileCount: backup.fileCount ?? null,
+                    changedFiles: backup.changedFiles ?? null,
+                    deletedFiles: backup.deletedFiles ?? null,
                     createdAt: backup.createdAt,
                 },
             });

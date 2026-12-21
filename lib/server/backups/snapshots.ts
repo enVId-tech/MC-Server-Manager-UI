@@ -1,0 +1,287 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import extractZip from 'extract-zip';
+import yazl from 'yazl';
+
+/**
+ * Files smaller than this threshold are always SHA-256 hashed during incremental snapshot scans
+ * (catches same-millisecond overwrites of critical files like level.dat, playerdata, and configs).
+ * Larger files (e.g. .mca region files) use (size, mtimeMs) as a fast-path unchanged check.
+ */
+export const SMALL_FILE_HASH_BYTES = 64 * 1024;
+
+export interface SnapshotFileEntry {
+    size: number;
+    mtimeMs: number;
+    hash: string;
+}
+
+export interface SnapshotManifest {
+    /** Files present in this snapshot's zip (all files for a base snapshot; added/modified files for a delta) */
+    entries: Record<string, SnapshotFileEntry>;
+    /** Relative POSIX paths removed relative to the parent snapshot (always empty for a base snapshot) */
+    deleted: string[];
+}
+
+export interface SnapshotNode {
+    id: string;
+    snapshotType: 'base' | 'delta' | 'full';
+    parentId?: string | null;
+}
+
+export interface SnapshotLayer {
+    /** Absolute path to the local zip file on disk */
+    zipPath: string;
+    /** Paths deleted by this layer relative to the previous layer */
+    deleted: string[];
+    /** Number of file entries expected inside zipPath (0 skips extraction) */
+    entryCount: number;
+}
+
+export function hashBuffer(buffer: Buffer): string {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+export function serializeManifest(manifest: SnapshotManifest): Buffer {
+    return gzipSync(Buffer.from(JSON.stringify(manifest), 'utf8'));
+}
+
+export function deserializeManifest(data: Buffer): SnapshotManifest {
+    const parsed = JSON.parse(gunzipSync(data).toString('utf8')) as Partial<SnapshotManifest>;
+    return {
+        entries: parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : {},
+        deleted: Array.isArray(parsed.deleted) ? parsed.deleted.filter((item): item is string => typeof item === 'string') : [],
+    };
+}
+
+/** Replays manifests from base to target and returns the complete effective file map at target. */
+export function computeEffectiveManifest(chain: SnapshotManifest[]): Record<string, SnapshotFileEntry> {
+    const state: Record<string, SnapshotFileEntry> = {};
+    for (const layer of chain) {
+        for (const removed of layer.deleted) {
+            delete state[removed];
+        }
+        for (const [relPath, meta] of Object.entries(layer.entries)) {
+            state[relPath] = meta;
+        }
+    }
+    return state;
+}
+
+export function summarizeEffectiveManifest(effective: Record<string, SnapshotFileEntry>): { totalSizeBytes: number; fileCount: number } {
+    let totalSizeBytes = 0;
+    let fileCount = 0;
+    for (const meta of Object.values(effective)) {
+        totalSizeBytes += meta.size;
+        fileCount += 1;
+    }
+    return { totalSizeBytes, fileCount };
+}
+
+/**
+ * Computes the exact manifest resulting from folding `parent` into `child` (so `child` replaces `parent`
+ * in the chain without losing a single file or deletion).
+ *
+ * - If `parent` is a base snapshot (`parentIsBase === true`), the merged result is a new base with `deleted: []`.
+ * - If `parent` is a middle delta snapshot, the merged result is a delta relative to `parent`'s parent.
+ */
+export function mergeManifests(parent: SnapshotManifest, child: SnapshotManifest, parentIsBase: boolean): SnapshotManifest {
+    const entries: Record<string, SnapshotFileEntry> = { ...parent.entries };
+    for (const removed of child.deleted) {
+        delete entries[removed];
+    }
+    for (const [relPath, meta] of Object.entries(child.entries)) {
+        entries[relPath] = meta;
+    }
+
+    if (parentIsBase) {
+        return { entries, deleted: [] };
+    }
+
+    const deleted = new Set<string>(parent.deleted);
+    for (const removed of child.deleted) {
+        deleted.add(removed);
+    }
+    for (const relPath of Object.keys(child.entries)) {
+        deleted.delete(relPath);
+    }
+    return { entries, deleted: [...deleted].sort((a, b) => a.localeCompare(b)) };
+}
+
+/**
+ * Resolves the ordered chain `[base, delta1, ..., target]` ending at `targetId`.
+ * Throws if a parent link is missing or a cycle is detected.
+ */
+export function resolveChain<T extends SnapshotNode>(nodes: T[], targetId: string): T[] {
+    const byId = new Map(nodes.map(node => [node.id, node]));
+    const chain: T[] = [];
+    const visited = new Set<string>();
+
+    let current = byId.get(targetId);
+    if (!current) {
+        throw new Error(`Snapshot ${targetId} was not found.`);
+    }
+
+    for (;;) {
+        if (visited.has(current.id)) {
+            throw new Error(`Cycle detected in snapshot chain at ${current.id}.`);
+        }
+        visited.add(current.id);
+        chain.push(current);
+
+        if (current.snapshotType !== 'delta' || !current.parentId) {
+            break;
+        }
+        const parent = byId.get(current.parentId);
+        if (!parent) {
+            throw new Error(`Missing parent snapshot ${current.parentId} for ${current.id}.`);
+        }
+        current = parent;
+    }
+
+    return chain.reverse();
+}
+
+/** Returns the immediate child snapshot whose `parentId` matches `parentId`, if any. */
+export function findChildSnapshot<T extends SnapshotNode>(nodes: T[], parentId: string): T | null {
+    return nodes.find(node => node.snapshotType === 'delta' && node.parentId === parentId) ?? null;
+}
+
+/** Resolves a POSIX relative path inside `root` and refuses traversal or NUL bytes. */
+function resolveWithinDir(root: string, relPath: string): string | null {
+    if (!relPath || relPath.includes('\0')) return null;
+    const parts = relPath.replace(/\\/g, '/').split('/').filter(part => part !== '' && part !== '.');
+    if (parts.length === 0 || parts.includes('..')) return null;
+    const resolvedRoot = path.resolve(root);
+    const absolute = path.resolve(resolvedRoot, ...parts);
+    const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    return absolute.startsWith(prefix) ? absolute : null;
+}
+
+/** Applies a sequence of snapshot layers into `destDir`, deleting removed paths and overlaying changed zips in order. */
+export async function materializeLayersToDir(layers: SnapshotLayer[], destDir: string): Promise<void> {
+    await fsp.mkdir(destDir, { recursive: true });
+    for (const layer of layers) {
+        for (const removed of layer.deleted) {
+            const target = resolveWithinDir(destDir, removed);
+            if (target) {
+                await fsp.rm(target, { recursive: true, force: true }).catch(() => undefined);
+            }
+        }
+        if (layer.entryCount > 0) {
+            await extractZip(layer.zipPath, { dir: destDir });
+        }
+    }
+}
+
+async function* walkLocalFiles(root: string, rel = ''): AsyncGenerator<{ abs: string; rel: string }> {
+    const dir = rel ? path.join(root, rel) : root;
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+        const abs = path.join(root, ...nextRel.split('/'));
+        if (entry.isDirectory()) {
+            yield* walkLocalFiles(root, nextRel);
+        } else if (entry.isFile()) {
+            yield { abs, rel: nextRel };
+        }
+    }
+}
+
+/** Writes every regular file inside `sourceDir` into a zip file at `outZipPath` using streaming file reads. */
+export async function writeZipFromDirectory(sourceDir: string, outZipPath: string): Promise<number> {
+    const zip = new yazl.ZipFile();
+    const out = fs.createWriteStream(outZipPath);
+    const done = pipeline(zip.outputStream as unknown as Readable, out);
+
+    try {
+        for await (const file of walkLocalFiles(sourceDir)) {
+            zip.addFile(file.abs, file.rel, { compress: true });
+        }
+        zip.end();
+        await done;
+        return (await fsp.stat(outZipPath)).size;
+    } catch (error) {
+        out.destroy();
+        await fsp.rm(outZipPath, { force: true }).catch(() => undefined);
+        throw error;
+    }
+}
+
+/**
+ * Materializes `layers` into a temporary directory and returns a readable zip stream representing the
+ * complete stitched backup. Automatically cleans up the temporary directory when the stream closes.
+ */
+export async function createStitchedZipStream(
+    layers: SnapshotLayer[],
+    onCleanup?: () => Promise<void> | void,
+): Promise<Readable> {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-dl-'));
+    let cleaned = false;
+    const cleanup = async () => {
+        if (cleaned) return;
+        cleaned = true;
+        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        if (onCleanup) await onCleanup();
+    };
+
+    try {
+        await materializeLayersToDir(layers, tempDir);
+    } catch (error) {
+        await cleanup();
+        throw error;
+    }
+
+    const zip = new yazl.ZipFile();
+    const out = new PassThrough();
+    out.once('close', () => {
+        void cleanup();
+    });
+    (zip.outputStream as unknown as Readable).on('error', error => {
+        if (!out.destroyed) out.destroy(error);
+    });
+    (zip.outputStream as unknown as Readable).pipe(out);
+
+    void (async () => {
+        try {
+            for await (const file of walkLocalFiles(tempDir)) {
+                if (out.destroyed) return;
+                zip.addFile(file.abs, file.rel, { compress: true });
+            }
+            if (!out.destroyed) {
+                zip.end();
+            }
+        } catch (error) {
+            if (!out.destroyed) out.destroy(error as Error);
+        }
+    })();
+
+    return out;
+}
+
+/**
+ * Merges a parent snapshot zip + manifest with its immediate child snapshot zip + manifest into
+ * a single zip written at `outZipPath`, returning the merged zip size and manifest.
+ */
+export async function mergeSnapshotZipFiles(
+    parent: { layer: SnapshotLayer; manifest: SnapshotManifest; isBase: boolean },
+    child: { layer: SnapshotLayer; manifest: SnapshotManifest },
+    outZipPath: string,
+): Promise<{ sizeBytes: number; manifest: SnapshotManifest }> {
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-merge-'));
+    try {
+        await materializeLayersToDir([parent.layer, child.layer], tempDir);
+        const sizeBytes = await writeZipFromDirectory(tempDir, outZipPath);
+        const manifest = mergeManifests(parent.manifest, child.manifest, parent.isBase);
+        return { sizeBytes, manifest };
+    } finally {
+        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+}

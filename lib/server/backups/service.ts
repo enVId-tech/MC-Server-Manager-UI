@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import dbConnect from '@/lib/db/dbConnect';
 import Backup, { type IBackup } from '@/lib/objects/Backup';
+import BackupManifest from '@/lib/objects/BackupManifest';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
-import { createBackupStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
+import { createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
 import { getContainerName } from '@/lib/server/containerNames';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
@@ -20,8 +22,21 @@ import {
     getStructuredServerBackupFolder,
     isBackupStructurePreserved,
     resolveLocalBackupPath,
+    type BackupLocation,
     type BackupTarget,
 } from './paths';
+import {
+    computeEffectiveManifest,
+    createStitchedZipStream,
+    deserializeManifest,
+    mergeSnapshotZipFiles,
+    resolveChain,
+    serializeManifest,
+    summarizeEffectiveManifest,
+    type SnapshotFileEntry,
+    type SnapshotLayer,
+    type SnapshotManifest,
+} from './snapshots';
 import { effectivePolicy, getBackupDefaults } from './settings';
 
 /** Most that is held in memory when the storage is WebDAV, which cannot be written as a stream */
@@ -35,6 +50,25 @@ const running = new Set<string>();
 
 function stamp(date: Date): string {
     return date.toISOString().replace(/\.\d+Z$/, '').replace('T', '_').replace(/:/g, '-');
+}
+
+async function saveManifest(backupId: string, manifest: SnapshotManifest): Promise<void> {
+    await BackupManifest.updateOne(
+        { backupId },
+        { $set: { backupId, data: serializeManifest(manifest) } },
+        { upsert: true },
+    );
+}
+
+async function loadManifest(backupId: string): Promise<SnapshotManifest | null> {
+    const doc = await BackupManifest.findOne({ backupId }).lean<{ data?: Buffer | { buffer?: Buffer } }>();
+    if (!doc?.data) return null;
+    const buffer = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data as unknown as Uint8Array);
+    return deserializeManifest(buffer);
+}
+
+async function deleteManifest(backupId: string): Promise<void> {
+    await BackupManifest.deleteOne({ backupId });
 }
 
 /** Streams a zip directly to a local filesystem path inside the given root, rejecting symlink escapes */
@@ -87,7 +121,68 @@ async function writeZip(target: BackupTarget, source: Readable): Promise<number>
     return size;
 }
 
-/** The zip of a backup as a stream for the download */
+/** Resolves a backup zip to a local file path, downloading to a temp file when stored over WebDAV. */
+async function materializeZipPath(
+    backup: Pick<IBackup, 'path' | 'location'>,
+): Promise<{ zipPath: string; cleanup?: () => Promise<void> }> {
+    if (backup.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) {
+            throw new Error('This backup is stored in a custom backup folder, but BACKUP_PATH is not configured.');
+        }
+        const local = resolveLocalBackupPath(backup, { backupRoot });
+        if (!local) throw new Error('The backup path is invalid.');
+        await assertBackupPathWithinRoot(backupRoot, local, true);
+        await fsp.access(local);
+        return { zipPath: local };
+    }
+
+    const localRoot = getLocalStorageRoot();
+    const local = resolveLocalBackupPath(backup, { localStorageRoot: localRoot });
+    if (localRoot && local) {
+        await assertBackupPathWithinRoot(localRoot, local, true);
+        await fsp.access(local);
+        return { zipPath: local };
+    }
+
+    const buffer = await serverStorage.getFileContents(backup.path);
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-zip-'));
+    const tempFile = path.join(tempDir, 'layer.zip');
+    await fsp.writeFile(tempFile, buffer);
+    return {
+        zipPath: tempFile,
+        cleanup: () => fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined),
+    };
+}
+
+/** Removes the physical file of a single backup without touching its DB record or children. */
+async function deleteBackupFile(backup: Pick<IBackup, 'path' | 'location'>): Promise<void> {
+    if (backup.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) {
+            throw new Error('This backup is stored in a custom backup folder, but BACKUP_PATH is not configured.');
+        }
+        const local = resolveLocalBackupPath(backup, { backupRoot });
+        if (local) {
+            try {
+                await assertBackupPathWithinRoot(backupRoot, local, false);
+                await fsp.rm(local, { force: true });
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                    throw error;
+                }
+            }
+        }
+    } else {
+        try {
+            await serverStorage.deleteFile(backup.path);
+        } catch {
+            // A file that is already gone is what was wanted
+        }
+    }
+}
+
+/** The raw zip file of a single backup as a stream. */
 export async function readBackup(backup: Pick<IBackup, 'path' | 'location'>): Promise<Readable> {
     if (backup.location === 'custom') {
         const backupRoot = getBackupRoot();
@@ -109,6 +204,115 @@ export async function readBackup(backup: Pick<IBackup, 'path' | 'location'>): Pr
         return fs.createReadStream(local);
     }
     return Readable.from(await serverStorage.getFileContents(backup.path));
+}
+
+export interface BackupDownload {
+    stream: Readable;
+    /** Exact Content-Length when streaming a standalone base/full zip directly; undefined when stitching on the fly */
+    contentLength?: number;
+}
+
+/**
+ * Opens a complete downloadable zip for any backup.
+ * Base and legacy full backups stream directly from storage with Content-Length.
+ * Incremental delta snapshots stitch together their chain `[base, ..., target]` into a single downloadable zip.
+ */
+export async function openBackupDownload(backup: IBackup): Promise<BackupDownload> {
+    await dbConnect();
+    if (backup.snapshotType !== 'delta') {
+        return {
+            stream: await readBackup(backup),
+            contentLength: backup.sizeBytes,
+        };
+    }
+
+    const all = await Backup.find({ serverId: backup.serverId });
+    const byId = new Map(all.map(item => [String(item._id), item]));
+    const chainNodes = resolveChain(
+        all.map(item => ({
+            id: String(item._id),
+            snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+            parentId: item.parentId ?? null,
+        })),
+        String(backup._id),
+    );
+
+    const cleanups: Array<() => Promise<void>> = [];
+    const cleanupAll = async () => {
+        for (const fn of cleanups) {
+            await fn().catch(() => undefined);
+        }
+    };
+
+    try {
+        const layers: SnapshotLayer[] = [];
+        for (const node of chainNodes) {
+            const doc = byId.get(node.id);
+            if (!doc) throw new Error(`Snapshot ${node.id} is missing.`);
+            const manifest = await loadManifest(node.id);
+            if (!manifest) throw new Error(`Snapshot manifest for ${node.id} is missing.`);
+            const mat = await materializeZipPath(doc);
+            if (mat.cleanup) cleanups.push(mat.cleanup);
+            layers.push({
+                zipPath: mat.zipPath,
+                deleted: manifest.deleted,
+                entryCount: Object.keys(manifest.entries).length,
+            });
+        }
+        const stream = await createStitchedZipStream(layers, cleanupAll);
+        return { stream };
+    } catch (error) {
+        await cleanupAll();
+        throw error;
+    }
+}
+
+/** Finds the latest valid snapshot chain tail for `(serverId, scope, location)` to base the next delta on. */
+async function findLatestSnapshotParent(
+    serverId: string,
+    scope: BackupScope,
+    location: BackupLocation,
+): Promise<{ parent: IBackup; effective: Record<string, SnapshotFileEntry> } | null> {
+    const candidates = await Backup.find({
+        serverId,
+        scope,
+        snapshotType: { $in: ['base', 'delta'] },
+    }).sort({ createdAt: -1 });
+
+    // Only chain snapshots stored on the same root (custom BACKUP_PATH vs default storage)
+    const compatible = candidates.filter(item => (item.location ?? 'storage') === location);
+    if (compatible.length === 0) return null;
+
+    const nodes = compatible.map(item => ({
+        id: String(item._id),
+        snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+        parentId: item.parentId ?? null,
+    }));
+
+    for (const candidate of compatible) {
+        try {
+            const chain = resolveChain(nodes, String(candidate._id));
+            const manifests: SnapshotManifest[] = [];
+            let complete = true;
+            for (const node of chain) {
+                const manifest = await loadManifest(node.id);
+                if (!manifest) {
+                    complete = false;
+                    break;
+                }
+                manifests.push(manifest);
+            }
+            if (!complete) continue;
+            return {
+                parent: candidate,
+                effective: computeEffectiveManifest(manifests),
+            };
+        } catch {
+            // Try older snapshot if this chain is broken
+        }
+    }
+
+    return null;
 }
 
 /** Secrets that must not be in any backup: the forwarding secrets of the proxies and the server's RCON password */
@@ -145,8 +349,10 @@ async function pauseSaving(server: IServer): Promise<() => Promise<void>> {
 }
 
 /**
- * Makes a backup of a server and records it. Defaults to world-and-dimension backups unless the server has
- * full-server backups enabled by an administrator (or `scopeOverride` is passed). The zip never holds proxy secrets.
+ * Makes an incremental snapshot backup of a server and records it.
+ * The first snapshot of a `(serverId, scope, location)` chain is a full `base`; every subsequent snapshot is a
+ * `delta` storing only files added or modified since the previous snapshot.
+ * Defaults to world-and-dimension backups unless full-server scope is enabled for this server by an admin.
  */
 export async function createServerBackup(server: IServer, kind: 'auto' | 'manual', scopeOverride?: BackupScope): Promise<IBackup> {
     await dbConnect();
@@ -169,14 +375,40 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
         const fileName = `${safeName}-${scope === 'worlds' ? 'worlds-' : ''}${stamp(started)}.zip`;
         const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
+        const parentInfo = await findLatestSnapshotParent(server.uniqueId, scope, target.location);
+        const snapshotType = parentInfo ? 'delta' : 'base';
+
         const secrets = await collectSecrets(server);
         const resume = await pauseSaving(server);
         let sizeBytes: number;
+        let manifest: SnapshotManifest;
         try {
-            sizeBytes = await writeZip(target, createBackupStream(base, { secrets, scope }));
+            const handle = createSnapshotStream(base, {
+                secrets,
+                scope,
+                parentEffective: parentInfo?.effective ?? null,
+            });
+            // Prevent unhandled rejection if writeZip throws before manifestPromise is awaited
+            handle.manifestPromise.catch(() => undefined);
+            const [written, resolvedManifest] = await Promise.all([
+                writeZip(target, handle.stream),
+                handle.manifestPromise,
+            ]);
+            sizeBytes = written;
+            manifest = resolvedManifest;
         } finally {
             await resume();
         }
+
+        const effective = parentInfo
+            ? computeEffectiveManifest([
+                { entries: parentInfo.effective, deleted: [] },
+                manifest,
+            ])
+            : manifest.entries;
+        const { totalSizeBytes, fileCount } = summarizeEffectiveManifest(effective);
+        const changedFiles = Object.keys(manifest.entries).length;
+        const deletedFiles = manifest.deleted.length;
 
         const record = await Backup.create({
             serverId: server.uniqueId,
@@ -184,11 +416,26 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
             ownerEmail: server.email,
             kind,
             scope,
+            snapshotType,
+            parentId: parentInfo ? String(parentInfo.parent._id) : null,
             fileName,
             path: target.path,
             location: target.location,
             sizeBytes,
+            totalSizeBytes,
+            fileCount,
+            changedFiles,
+            deletedFiles,
         });
+
+        try {
+            await saveManifest(String(record._id), manifest);
+        } catch (error) {
+            await Backup.deleteOne({ _id: record._id }).catch(() => undefined);
+            await deleteBackupFile(target).catch(() => undefined);
+            throw error;
+        }
+
         await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
         return record;
     } catch (error) {
@@ -204,40 +451,121 @@ export function isBackupRunning(serverId: string): boolean {
     return running.has(serverId);
 }
 
-/** Deletes one backup: its file and its record */
-export async function deleteBackup(backup: IBackup): Promise<void> {
-    if (backup.location === 'custom') {
-        const backupRoot = getBackupRoot();
-        if (!backupRoot) {
-            throw new Error('This backup is stored in a custom backup folder, but BACKUP_PATH is not configured.');
-        }
-        const local = resolveLocalBackupPath(backup, { backupRoot });
-        if (local) {
-            try {
-                await assertBackupPathWithinRoot(backupRoot, local, false);
-                await fsp.rm(local, { force: true });
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-                    throw error;
+/**
+ * Folds `parent` into `child` so `child` inherits `parent`'s role and files with `child`'s changes overlaid
+ * and deletions applied. Guarantees zero data loss when removing a base or middle snapshot.
+ */
+async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<void> {
+    const parentManifest = await loadManifest(String(parent._id));
+    const childManifest = await loadManifest(String(child._id));
+    if (!parentManifest || !childManifest) {
+        throw new Error('Cannot delete snapshot because a required snapshot manifest is missing.');
+    }
+
+    const parentMat = await materializeZipPath(parent);
+    const childMat = await materializeZipPath(child);
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-out-'));
+    const tempOut = path.join(tempDir, 'merged.zip');
+
+    try {
+        const { manifest: mergedManifest } = await mergeSnapshotZipFiles(
+            {
+                layer: {
+                    zipPath: parentMat.zipPath,
+                    deleted: parentManifest.deleted,
+                    entryCount: Object.keys(parentManifest.entries).length,
+                },
+                manifest: parentManifest,
+                isBase: parent.snapshotType === 'base',
+            },
+            {
+                layer: {
+                    zipPath: childMat.zipPath,
+                    deleted: childManifest.deleted,
+                    entryCount: Object.keys(childManifest.entries).length,
+                },
+                manifest: childManifest,
+            },
+            tempOut,
+        );
+
+        let mergedSizeBytes: number;
+        if (child.location === 'custom') {
+            const backupRoot = getBackupRoot();
+            if (!backupRoot) {
+                throw new Error('BACKUP_PATH is not configured.');
+            }
+            const childAbs = resolveLocalBackupPath(child, { backupRoot });
+            if (!childAbs) throw new Error('Child backup path is invalid.');
+            mergedSizeBytes = await writeLocalZip(backupRoot, childAbs, fs.createReadStream(tempOut));
+        } else {
+            const localRoot = getLocalStorageRoot();
+            const childAbs = resolveLocalBackupPath(child, { localStorageRoot: localRoot });
+            if (localRoot && childAbs) {
+                mergedSizeBytes = await writeLocalZip(localRoot, childAbs, fs.createReadStream(tempOut));
+            } else {
+                const buffer = await fsp.readFile(tempOut);
+                if (buffer.length > MAX_WEBDAV_BYTES) {
+                    throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
                 }
+                await serverStorage.uploadFile(child.path, buffer, true);
+                mergedSizeBytes = buffer.length;
             }
         }
-    } else {
-        try {
-            await serverStorage.deleteFile(backup.path);
-        } catch {
-            // A file that is already gone is what was wanted
+
+        await saveManifest(String(child._id), mergedManifest);
+        const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
+        const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
+
+        await Backup.updateOne(
+            { _id: child._id },
+            {
+                $set: {
+                    snapshotType: newSnapshotType,
+                    parentId: newParentId,
+                    sizeBytes: mergedSizeBytes,
+                    changedFiles: Object.keys(mergedManifest.entries).length,
+                    deletedFiles: mergedManifest.deleted.length,
+                },
+            },
+        );
+    } finally {
+        if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
+        if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
+        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+}
+
+/**
+ * Deletes one backup safely.
+ * If another snapshot depends on it (`parentId === backup._id`), the deleted snapshot is first folded into its
+ * child (so the child becomes the new base or inherits the delta) before the old file and record are removed.
+ */
+export async function deleteBackup(backup: IBackup): Promise<void> {
+    await dbConnect();
+    const id = String(backup._id);
+    if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+        const children = await Backup.find({ serverId: backup.serverId, parentId: id }).sort({ createdAt: 1 });
+        for (const child of children) {
+            await mergeParentIntoChild(backup, child);
         }
     }
+
+    await deleteBackupFile(backup);
+    await deleteManifest(id);
     await Backup.deleteOne({ _id: backup._id });
 }
 
-/** Deletes every backup of a server, for when the server itself is deleted */
+/** Deletes every backup of a server without unnecessary merging, for when the server itself is deleted. */
 export async function deleteAllBackups(serverId: string): Promise<number> {
     await dbConnect();
     const all = await Backup.find({ serverId });
     const hadStorageBackup = all.some(item => item.location !== 'custom');
-    for (const backup of all) await deleteBackup(backup);
+    for (const backup of all) {
+        await deleteBackupFile(backup).catch(() => undefined);
+        await deleteManifest(String(backup._id)).catch(() => undefined);
+        await Backup.deleteOne({ _id: backup._id });
+    }
 
     // Only delete the per-server directory when structured folders are enabled; never remove a shared flat folder
     if (isBackupStructurePreserved()) {
@@ -265,10 +593,11 @@ export async function deleteAllBackups(serverId: string): Promise<number> {
     return all.length;
 }
 
-/** Deletes the oldest automatic backups beyond the number to keep. Backups made by hand are never pruned */
+/** Deletes the oldest automatic backups beyond the number to keep, rolling base snapshots forward safely. Manual backups are never pruned. */
 export async function pruneBackups(serverId: string, keep: number): Promise<number> {
     const automatic = await Backup.find({ serverId, kind: 'auto' }).sort({ createdAt: -1 });
-    const surplus = automatic.slice(keep);
+    // Process oldest surplus snapshots first so the base rolls forward one step at a time
+    const surplus = automatic.slice(keep).reverse();
     for (const backup of surplus) await deleteBackup(backup);
     return surplus.length;
 }

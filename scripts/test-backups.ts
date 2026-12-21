@@ -17,8 +17,19 @@ async function main() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-test-'));
     process.env.STORAGE_BACKEND = 'local';
     process.env.LOCAL_STORAGE_PATH = root;
-    const { createBackupStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
+    const { createBackupStream, createSnapshotStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
     const { effectivePolicy, cleanPolicy } = await import('../lib/server/backups/settings');
+    const {
+        SMALL_FILE_HASH_BYTES,
+        computeEffectiveManifest,
+        createStitchedZipStream,
+        deserializeManifest,
+        findChildSnapshot,
+        mergeManifests,
+        mergeSnapshotZipFiles,
+        resolveChain,
+        serializeManifest,
+    } = await import('../lib/server/backups/snapshots');
     const {
         assertBackupPathWithinRoot,
         buildBackupTarget,
@@ -160,6 +171,201 @@ async function main() {
         /No world folders were found/i,
     );
     console.log('  ✓ world-only backup discovery and scoping');
+
+    // Incremental snapshot tests (diffing, fast-path skip, empty delta, stitching, base rollover, middle merge)
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-snap-test-'));
+    try {
+        // Pure manifest tests
+        const m0 = {
+            entries: {
+                'a.txt': { size: 1, mtimeMs: 10, hash: 'h-a1' },
+                'b.txt': { size: 1, mtimeMs: 10, hash: 'h-b1' },
+                'c.txt': { size: 1, mtimeMs: 10, hash: 'h-c1' },
+            },
+            deleted: [],
+        };
+        const m1 = {
+            entries: {
+                'b.txt': { size: 2, mtimeMs: 20, hash: 'h-b2' },
+                'd.txt': { size: 1, mtimeMs: 20, hash: 'h-d1' },
+            },
+            deleted: ['c.txt'],
+        };
+        const m2 = {
+            entries: {
+                'c.txt': { size: 2, mtimeMs: 30, hash: 'h-c2' },
+                'e.txt': { size: 1, mtimeMs: 30, hash: 'h-e1' },
+            },
+            deleted: ['d.txt', 'a.txt'],
+        };
+
+        // Gzipped serialization roundtrip
+        assert.deepEqual(deserializeManifest(serializeManifest(m1)), m1);
+
+        // Merging base + delta produces a standalone base
+        const mergedBase = mergeManifests(m0, m1, true);
+        assert.deepEqual(mergedBase.deleted, []);
+        assert.deepEqual(mergedBase.entries, {
+            'a.txt': m0.entries['a.txt'],
+            'b.txt': m1.entries['b.txt'],
+            'd.txt': m1.entries['d.txt'],
+        });
+
+        // Merging middle delta + child delta equals applying both in order on top of base
+        const mergedMid = mergeManifests(m1, m2, false);
+        assert.deepEqual(
+            computeEffectiveManifest([m0, mergedMid]),
+            computeEffectiveManifest([m0, m1, m2]),
+        );
+
+        // Chain resolution & error checks
+        const nodes = [
+            { id: 's0', snapshotType: 'base' as const, parentId: null },
+            { id: 's1', snapshotType: 'delta' as const, parentId: 's0' },
+            { id: 's2', snapshotType: 'delta' as const, parentId: 's1' },
+        ];
+        assert.deepEqual(resolveChain(nodes, 's2').map(n => n.id), ['s0', 's1', 's2']);
+        assert.equal(findChildSnapshot(nodes, 's0')?.id, 's1');
+        assert.equal(findChildSnapshot(nodes, 's2'), null);
+        assert.throws(() => resolveChain([{ id: 's1', snapshotType: 'delta', parentId: 'missing' }], 's1'), /Missing parent/);
+        assert.throws(() => resolveChain([
+            { id: 'a', snapshotType: 'delta', parentId: 'b' },
+            { id: 'b', snapshotType: 'delta', parentId: 'a' },
+        ], 'a'), /Cycle detected/);
+
+        // Real end-to-end snapshot zip chain on a fake world server
+        const snapSrv = path.join(root, 'minecraft-servers', 'alex', 'snap-srv');
+        const writeS = async (rel: string, content: string | Buffer) => {
+            await fs.mkdir(path.dirname(path.join(snapSrv, rel)), { recursive: true });
+            await fs.writeFile(path.join(snapSrv, rel), content);
+        };
+        const largeRegion = Buffer.alloc(SMALL_FILE_HASH_BYTES + 8192, 0x42);
+        await writeS('server.properties', 'level-name=world\n');
+        await writeS('world/level.dat', 'level-v1');
+        await writeS('world/old.dat', 'to-be-deleted');
+        await writeS('world/region/r.0.0.mca', largeRegion);
+        await writeS('plugins/Ignored.jar', 'not-in-world-backup');
+
+        const writeHandleToZip = async (
+            handle: ReturnType<typeof createSnapshotStream>,
+            zipPath: string,
+        ) => {
+            const chunks: Buffer[] = [];
+            const [_, manifest] = await Promise.all([
+                (async () => {
+                    for await (const chunk of handle.stream) chunks.push(Buffer.from(chunk as Buffer));
+                })(),
+                handle.manifestPromise,
+            ]);
+            void _;
+            const buf = Buffer.concat(chunks);
+            await fs.writeFile(zipPath, buf);
+            return { zipPath, size: buf.length, manifest };
+        };
+
+        const streamToZip = async (stream: NodeJS.ReadableStream) => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of stream) chunks.push(Buffer.from(chunk as Buffer));
+            return new AdmZip(Buffer.concat(chunks));
+        };
+
+        // S0: base snapshot
+        const s0Path = path.join(snapDir, 's0.zip');
+        const s0 = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/snap-srv', { scope: 'worlds', secrets: [SECRET, RCON] }),
+            s0Path,
+        );
+        assert.deepEqual(Object.keys(s0.manifest.entries).sort(), ['world/level.dat', 'world/old.dat', 'world/region/r.0.0.mca']);
+        assert.deepEqual(s0.manifest.deleted, []);
+
+        // Mutate world for S1 (leave large region untouched!)
+        await writeS('world/level.dat', 'level-v2');
+        await writeS('world/data/map.dat', 'map-v1');
+        await fs.rm(path.join(snapSrv, 'world/old.dat'));
+
+        const s1Path = path.join(snapDir, 's1.zip');
+        const eff0 = computeEffectiveManifest([s0.manifest]);
+        const s1 = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/snap-srv', { scope: 'worlds', secrets: [SECRET, RCON], parentEffective: eff0 }),
+            s1Path,
+        );
+        assert.deepEqual(Object.keys(s1.manifest.entries).sort(), ['world/data/map.dat', 'world/level.dat']);
+        assert.deepEqual(s1.manifest.deleted, ['world/old.dat']);
+        const s1Zip = new AdmZip(s1Path);
+        assert.ok(!s1Zip.getEntries().some(e => e.entryName === 'world/region/r.0.0.mca'), 'unchanged large region file is skipped in delta');
+
+        // Mutate world for S2
+        await writeS('world/level.dat', 'level-v3');
+        await writeS('world/new2.dat', 'new2');
+        await fs.rm(path.join(snapSrv, 'world/data/map.dat'));
+
+        const s2Path = path.join(snapDir, 's2.zip');
+        const eff1 = computeEffectiveManifest([s0.manifest, s1.manifest]);
+        const s2 = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/snap-srv', { scope: 'worlds', secrets: [SECRET, RCON], parentEffective: eff1 }),
+            s2Path,
+        );
+        assert.deepEqual(Object.keys(s2.manifest.entries).sort(), ['world/level.dat', 'world/new2.dat']);
+        assert.deepEqual(s2.manifest.deleted, ['world/data/map.dat']);
+
+        // S3: empty delta (no changes since S2)
+        const s3Path = path.join(snapDir, 's3.zip');
+        const eff2 = computeEffectiveManifest([s0.manifest, s1.manifest, s2.manifest]);
+        const s3 = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/snap-srv', { scope: 'worlds', secrets: [SECRET, RCON], parentEffective: eff2 }),
+            s3Path,
+        );
+        assert.deepEqual(Object.keys(s3.manifest.entries), []);
+        assert.deepEqual(s3.manifest.deleted, []);
+
+        // Download stitching of [S0, S1, S2, S3] yields exact t2 state
+        const stitchedStream = await createStitchedZipStream([
+            { zipPath: s0.zipPath, deleted: s0.manifest.deleted, entryCount: Object.keys(s0.manifest.entries).length },
+            { zipPath: s1.zipPath, deleted: s1.manifest.deleted, entryCount: Object.keys(s1.manifest.entries).length },
+            { zipPath: s2.zipPath, deleted: s2.manifest.deleted, entryCount: Object.keys(s2.manifest.entries).length },
+            { zipPath: s3.zipPath, deleted: s3.manifest.deleted, entryCount: Object.keys(s3.manifest.entries).length },
+        ]);
+        const stitched = await streamToZip(stitchedStream);
+        assert.deepEqual(
+            stitched.getEntries().map(e => e.entryName).sort(),
+            ['world/level.dat', 'world/new2.dat', 'world/region/r.0.0.mca'],
+        );
+        assert.equal(stitched.readAsText('world/level.dat'), 'level-v3');
+        assert.equal(stitched.readAsText('world/new2.dat'), 'new2');
+        assert.ok(stitched.readFile('world/region/r.0.0.mca')!.equals(largeRegion));
+
+        // Base rollover: fold S0 into S1 -> S1 becomes new base; S2 remains delta on S1'
+        const s1MergedPath = path.join(snapDir, 's1-merged.zip');
+        const merged = await mergeSnapshotZipFiles(
+            { layer: { zipPath: s0.zipPath, deleted: s0.manifest.deleted, entryCount: Object.keys(s0.manifest.entries).length }, manifest: s0.manifest, isBase: true },
+            { layer: { zipPath: s1.zipPath, deleted: s1.manifest.deleted, entryCount: Object.keys(s1.manifest.entries).length }, manifest: s1.manifest },
+            s1MergedPath,
+        );
+        const s1MergedZip = new AdmZip(s1MergedPath);
+        assert.deepEqual(
+            s1MergedZip.getEntries().map(e => e.entryName).sort(),
+            ['world/data/map.dat', 'world/level.dat', 'world/region/r.0.0.mca'],
+        );
+        assert.equal(s1MergedZip.readAsText('world/level.dat'), 'level-v2');
+        assert.deepEqual(merged.manifest.deleted, []);
+
+        // Stitching [S1', S2] matches original [S0, S1, S2, S3]
+        const rolledStream = await createStitchedZipStream([
+            { zipPath: s1MergedPath, deleted: merged.manifest.deleted, entryCount: Object.keys(merged.manifest.entries).length },
+            { zipPath: s2.zipPath, deleted: s2.manifest.deleted, entryCount: Object.keys(s2.manifest.entries).length },
+        ]);
+        const rolled = await streamToZip(rolledStream);
+        assert.deepEqual(
+            rolled.getEntries().map(e => e.entryName).sort(),
+            ['world/level.dat', 'world/new2.dat', 'world/region/r.0.0.mca'],
+        );
+        assert.equal(rolled.readAsText('world/level.dat'), 'level-v3');
+        assert.equal(rolled.readAsText('world/new2.dat'), 'new2');
+        assert.ok(rolled.readFile('world/region/r.0.0.mca')!.equals(largeRegion));
+        console.log('  ✓ incremental snapshots, stitching, empty deltas, and base rollover merge');
+    } finally {
+        await fs.rm(snapDir, { recursive: true, force: true });
+    }
 
     // Backup directory & structure preservation tests
     const customRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-custom-root-'));

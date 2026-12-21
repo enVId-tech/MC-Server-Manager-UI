@@ -1,8 +1,16 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { PassThrough, Readable } from 'stream';
 import yazl from 'yazl';
 import YAML from 'yaml';
-import serverStorage from '@/lib/server/storage';
+import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
 import { isHiddenFromUsers, sanitizeForBackup } from '@/lib/server/accessPolicy';
+import {
+    SMALL_FILE_HASH_BYTES,
+    hashBuffer,
+    type SnapshotFileEntry,
+    type SnapshotManifest,
+} from '@/lib/server/backups/snapshots';
 
 export type BackupScope = 'worlds' | 'full';
 
@@ -177,7 +185,7 @@ function shouldSkipFile(rel: string, name: string, raw: boolean): boolean {
     return false;
 }
 
-async function* walk(base: string, raw: boolean, folder = ''): AsyncGenerator<{ rel: string; name: string; size: number }> {
+async function* walk(base: string, raw: boolean, folder = ''): AsyncGenerator<{ rel: string; name: string; size: number; lastmod?: string }> {
     let entries;
     try {
         entries = await serverStorage.getDirectoryContents(folder ? `${base}/${folder}` : base);
@@ -196,9 +204,157 @@ async function* walk(base: string, raw: boolean, folder = ''): AsyncGenerator<{ 
             yield* walk(base, raw, rel);
         } else {
             if (shouldSkipFile(rel, entry.basename, raw)) continue;
-            yield { rel, name: entry.basename, size: entry.size };
+            yield { rel, name: entry.basename, size: entry.size, lastmod: entry.lastmod };
         }
     }
+}
+
+async function getSourceFileMtime(virtualPath: string, lastmod?: string): Promise<number> {
+    const localRoot = getLocalStorageRoot();
+    if (localRoot) {
+        const resolvedRoot = path.resolve(localRoot);
+        const normalized = virtualPath.replace(/\\/g, '/').replace(/^\/+/, '');
+        const abs = path.resolve(resolvedRoot, normalized);
+        if (abs.startsWith(resolvedRoot + path.sep)) {
+            try {
+                return (await fsp.stat(abs)).mtimeMs;
+            } catch {
+                // Fall back to storage listing timestamp
+            }
+        }
+    }
+    const parsed = lastmod ? Date.parse(lastmod) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export interface SnapshotStreamOptions extends BackupOptions {
+    /** Effective file map of the parent snapshot. When omitted or null, creates a full base snapshot. */
+    parentEffective?: Record<string, SnapshotFileEntry> | null;
+}
+
+export interface SnapshotStreamHandle {
+    stream: Readable;
+    /** Resolves once the snapshot zip has finished streaming, returning its delta/base manifest. */
+    manifestPromise: Promise<SnapshotManifest>;
+}
+
+/**
+ * Streams a snapshot zip (either a full base or an incremental delta containing only files added or changed
+ * since `parentEffective`). Files >= SMALL_FILE_HASH_BYTES with matching (size, mtimeMs) are skipped without
+ * re-reading or re-compressing. Small files are always SHA-256 hashed so same-millisecond updates are caught.
+ */
+export function createSnapshotStream(base: string, options: SnapshotStreamOptions = {}): SnapshotStreamHandle {
+    const zip = new yazl.ZipFile();
+    const out = new PassThrough();
+    const raw = options.raw === true;
+    const secrets = options.secrets ?? [];
+    const parentEffective = options.parentEffective ?? null;
+    let closed = false;
+
+    out.once('close', () => { closed = true; });
+    (zip.outputStream as unknown as Readable).on('error', error => {
+        if (!out.destroyed) out.destroy(error);
+    });
+    (zip.outputStream as unknown as Readable).pipe(out);
+
+    let resolveManifest!: (manifest: SnapshotManifest) => void;
+    let rejectManifest!: (error: unknown) => void;
+    const manifestPromise = new Promise<SnapshotManifest>((resolve, reject) => {
+        resolveManifest = resolve;
+        rejectManifest = reject;
+    });
+
+    void (async () => {
+        const entries: Record<string, SnapshotFileEntry> = {};
+        const seen = new Set<string>();
+        try {
+            const roots = options.scope === 'worlds'
+                ? await findWorldFolders(base)
+                : [''];
+
+            if (options.scope === 'worlds' && roots.length === 0) {
+                throw new Error('No world folders were found in this server. Start the server once to generate a world, or enable full-server backups for this server.');
+            }
+
+            for (const root of roots) {
+                for await (const file of walk(base, raw, root)) {
+                    if (closed || out.destroyed) {
+                        throw new Error('Snapshot stream was closed before finishing.');
+                    }
+
+                    const fullVirtualPath = `${base}/${file.rel}`;
+                    const mtimeMs = await getSourceFileMtime(fullVirtualPath, file.lastmod);
+                    const prev = parentEffective?.[file.rel];
+
+                    // Fast path: unchanged large file (skip reading, hashing, sanitizing, and compressing)
+                    if (
+                        prev &&
+                        file.size >= SMALL_FILE_HASH_BYTES &&
+                        prev.size === file.size &&
+                        mtimeMs > 0 &&
+                        Math.abs(prev.mtimeMs - mtimeMs) < 1
+                    ) {
+                        seen.add(file.rel);
+                        continue;
+                    }
+
+                    let rawData: Buffer;
+                    try {
+                        rawData = await serverStorage.getFileContents(fullVirtualPath);
+                    } catch (error) {
+                        // Treat unreadable/locked files as seen so transient errors never mark healthy files as deleted
+                        seen.add(file.rel);
+                        console.warn(`[backup] skipping unreadable file ${file.rel}:`, error instanceof Error ? error.message : error);
+                        continue;
+                    }
+
+                    const rawSize = rawData.length;
+                    const hash = hashBuffer(rawData);
+
+                    let data: Buffer = rawData;
+                    if (!raw) {
+                        const cleaned = sanitizeForBackup(`/${file.rel}`, rawData);
+                        if (cleaned === null) continue;
+                        if (cleaned) data = cleaned;
+                        if (secrets.length > 0 && rawSize <= MAX_SCANNED_BYTES && TEXT_FILE.test(file.rel)) {
+                            data = redactKnownSecrets(data, secrets);
+                        }
+                    }
+
+                    seen.add(file.rel);
+
+                    // Content unchanged even though mtime differed or file was below fast-path threshold
+                    if (prev && prev.size === rawSize && prev.hash === hash) {
+                        continue;
+                    }
+
+                    entries[file.rel] = { size: rawSize, mtimeMs, hash };
+
+                    if (closed || out.destroyed) {
+                        throw new Error('Snapshot stream was closed before finishing.');
+                    }
+                    zip.addBuffer(data, file.rel, { compress: true });
+                    await waitForDrainOrClose(out);
+                }
+            }
+
+            const deleted = parentEffective
+                ? Object.keys(parentEffective)
+                    .filter(rel => !seen.has(rel))
+                    .sort((a, b) => a.localeCompare(b))
+                : [];
+
+            if (!closed && !out.destroyed) {
+                zip.end();
+            }
+            resolveManifest({ entries, deleted });
+        } catch (error) {
+            rejectManifest(error);
+            if (!out.destroyed) out.destroy(error as Error);
+        }
+    })();
+
+    return { stream: out, manifestPromise };
 }
 
 function waitForDrainOrClose(stream: PassThrough): Promise<void> {
