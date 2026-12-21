@@ -34,10 +34,16 @@ interface BackupItem {
     createdAt: string;
 }
 
-function snapshotLabel(type?: BackupSnapshotType): string {
-    if (type === 'base') return 'Base snapshot';
-    if (type === 'delta') return 'Incremental snapshot';
-    return 'Full backup';
+function engineShortLabel(engine?: BackupEngine): string {
+    if (engine === 'binary-diff') return 'Binary diff';
+    if (engine === 'chunk-dedup') return 'Chunk dedup';
+    return 'File zip';
+}
+
+function snapshotShortLabel(type?: BackupSnapshotType): string {
+    if (type === 'base') return 'Base';
+    if (type === 'delta') return 'Delta';
+    return 'Full';
 }
 
 interface RawPolicy {
@@ -423,38 +429,44 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 </div>
                 {data.backups.length === 0 && <div className={styles.empty}>No backups yet.</div>}
                 {data.backups.map(item => (
-                    <div key={item.id} className={styles.addressRow}>
-                        <label className={styles.field}>
-                            <span>Snapshot engine (this server)</span>
-                            <select className={styles.select} value={engine} onChange={event => setEngine(event.target.value as ServerBackupEngineSetting)}>
-                                <option value="default">Follow global default ({engineLabel(defaults?.engine)})</option>
-                                <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
-                                <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
-                                <option value="file-zip">3. File-level incremental zips</option>
-                            </select>
-                        </label>
-
-                        <div>
-                            <span className={styles.addressLabel}>
-                                {item.kind === 'auto' ? 'Automatic' : 'Made by an administrator'} · {snapshotLabel(item.snapshotType)} · {engineLabel(item.engine)} · {item.scope === 'worlds' ? 'Worlds only' : 'Full server'}
-                            </span>
-                            <span>
-                                {new Date(item.createdAt).toLocaleString()} · <span className={styles.mono}>{formatSize(item.sizeBytes)}</span>
+                    <div key={item.id} className={styles.addressRow} style={{ padding: '0.6rem 0.75rem', gap: '0.75rem', alignItems: 'center' }}>
+                        <div style={{ minWidth: 0, display: 'grid', gap: '0.25rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.9rem' }}>
+                                <span style={{ fontWeight: 600 }}>{new Date(item.createdAt).toLocaleString()}</span>
+                                <span className={styles.mono} style={{ fontSize: '0.84rem', color: '#cbd5e1' }}>{formatSize(item.sizeBytes)}</span>
                                 {item.snapshotType === 'delta' && item.totalSizeBytes !== null && item.totalSizeBytes !== undefined && (
-                                    <> ({formatSize(item.totalSizeBytes)} full)</>
+                                    <span className={styles.muted} style={{ fontSize: '0.78rem' }}>
+                                        ({formatSize(item.totalSizeBytes)} full
+                                        {item.changedFiles !== null && item.changedFiles !== undefined
+                                            ? ` · +${item.changedFiles}${item.deletedFiles ? `/-${item.deletedFiles}` : ''}`
+                                            : ''}
+                                        )
+                                    </span>
                                 )}
-                                {item.snapshotType === 'delta' && item.changedFiles !== null && item.changedFiles !== undefined && (
-                                    <> · +{item.changedFiles} changed{item.deletedFiles ? `, -${item.deletedFiles} deleted` : ''}</>
-                                )}
-                            </span>
+                            </div>
+                            <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', alignItems: 'center', fontSize: '0.72rem', color: '#94a3b8' }}>
+                                <span className={styles.badge} style={{ padding: '0.1rem 0.42rem', fontSize: '0.68rem' }}>
+                                    {item.kind === 'auto' ? 'Auto' : 'Admin'}
+                                </span>
+                                <span className={styles.badge} style={{ padding: '0.1rem 0.42rem', fontSize: '0.68rem' }}>
+                                    {snapshotShortLabel(item.snapshotType)}
+                                </span>
+                                <span className={styles.badge} style={{ padding: '0.1rem 0.42rem', fontSize: '0.68rem' }}>
+                                    {engineShortLabel(item.engine)}
+                                </span>
+                                <span className={styles.badge} style={{ padding: '0.1rem 0.42rem', fontSize: '0.68rem' }}>
+                                    {item.scope === 'worlds' ? 'Worlds' : 'Full server'}
+                                </span>
+                            </div>
                         </div>
-                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                            <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
+                        <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0, alignItems: 'center' }}>
+                            <a className={`${styles.btn} ${styles.small}`} style={{ whiteSpace: 'nowrap' }} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
                                 <FaDownload aria-hidden="true" /> Download
                             </a>
                             {isAdmin && canAdminDeleteBackup(item) && (
                                 <button
                                     className={`${styles.btn} ${styles.small} ${styles.danger}`}
+                                    style={{ whiteSpace: 'nowrap' }}
                                     disabled={busy !== null}
                                     onClick={() => deleteItem(item)}
                                     aria-label={`Delete backup from ${new Date(item.createdAt).toLocaleString()}`}
