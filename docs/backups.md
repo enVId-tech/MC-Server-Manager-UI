@@ -76,6 +76,18 @@ A server's rule and scope only apply to that server and do not change any other 
 
 In **Admin → Backups** (both the quick **Back up now** button on each table row and the **Manage** panel) or in a server's own **Backups** tab, administrators can trigger a backup immediately for **any server at any time**—regardless of whether its automatic backup job is enabled, paused, set to **No automatic backups**, or `BACKGROUND_JOBS=false`. In the **Run backup now** section, administrators can pick the **Backup type** (**Incremental snapshot** by default, automatically falling back to a **Base snapshot** when no compatible chain exists; **Base snapshot** to start a fresh chain; or **Full standalone backup**) and **Backup scope** (**worlds only** or **full server**). Administrators can download any backup and delete **Base** snapshots (rolling forward into any dependent delta first), **manual incremental** snapshots (merging their changed data into the previous snapshot and re-linking any newer child snapshot to it), or standalone **Full** backups. Automatic incremental (`delta`) snapshots cannot be deleted manually and are trimmed automatically by the retention limit. Backups made by hand are never deleted automatically. When a server's rule keeps fewer copies than it has, the oldest automatic ones are removed.
 
+## Snapshot storage engines (1, 2, and 3)
+
+Administrators can choose which incremental snapshot engine to use **globally** (**Admin → Backups → Default rule**) and override it **per server** (**Admin → Backups → Manage** or the server's **Backups** tab):
+
+| Option | Engine | How it stores changes |
+| --- | --- | --- |
+| **1. Binary diffs** | `binary-diff` | Stores modified files as compact byte-level `MCDP` binary patches (`<file>.mcdp`) verified with SHA-256 (falls back to storing the file whole when a patch is not smaller). Great for large `.mca` region files where only a few chunks changed. |
+| **2. Chunk deduplication** | `chunk-dedup` | Splits files into variable-size content-defined chunks (Gear rolling hash, ~8 KB average), zlib-compresses each unique chunk once inside a shared `.chunks/` store, and records each snapshot as an independent chunk recipe manifest. Automatically garbage-collects unreferenced chunks on deletion/pruning and deduplicates identical data across snapshots and servers. |
+| **3. File-level incremental zips** *(default)* | `file-zip` | Stores a full `Base` zip once, then `Snapshot` zips containing only files added or modified since the previous snapshot. |
+
+All three engines are interchangeable at download time: downloading **any** backup always streams a standard complete `.zip` file, and existing backups remain downloadable and prunable when you switch engines globally or per server.
+
 ## How incremental snapshots work
 
 By default (**Use incremental snapshots** is **on** in **Admin → Backups → Default rule**), backups are stored as a ZFS-style **incremental snapshot chain** instead of recreating and storing a full copy of the world every time. Administrators can turn this toggle **off** inside the website at any time to switch back to saving each backup wholly as a standalone zip:
