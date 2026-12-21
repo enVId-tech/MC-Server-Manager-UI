@@ -61,13 +61,53 @@ While a **running** server is copied, the manager asks it (through RCON) to save
 
 ## Where backups are stored
 
-Backups are zip files in the storage, in `<base path>/.backups/<server id>/`, next to the owner folders and **not inside any server folder**, so a backup never contains other backups and users cannot browse or edit them in the Files tab.
+By default, backups are zip files in your server storage, in `<base path>/.backups/<server id>/`, next to the owner folders and **not inside any server folder**, so a backup never contains other backups and users cannot browse or edit them in the Files tab.
 
-- With **local storage** a backup is written as a stream, so large worlds do not fill memory.
-- With **WebDAV** the whole zip is held in memory first, and a backup above 1 GB fails with a message. Use local storage for large servers.
+- With **local storage** (or a custom `BACKUP_PATH`) a backup is written as a stream, so large worlds do not fill memory.
+- With **WebDAV** and no custom `BACKUP_PATH`, the whole zip is held in memory first, and a backup above 1 GB fails with a message. Set `BACKUP_PATH` to a mounted local volume (or use local storage) for large servers.
+
+### Custom backup directory (for example a separate TrueNAS dataset)
+
+To store backups on a different disk, folder, or TrueNAS dataset, mount it into the app container in `docker-compose.yml` and set `BACKUP_PATH` to match the container path:
+
+```yaml
+services:
+  mc-server-creator:
+    volumes:
+      - ./mc-server-creator:/data
+      # Separate dataset for backups (adjust the host path for your TrueNAS pool/dataset)
+      - /mnt/tank/backups:/data/backups
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/minecraft-server-creator
+      # Must match the container path on the right side of the volume mount above
+      BACKUP_PATH: /data/backups
+      # Keep the original directory structure inside BACKUP_PATH (default: "true").
+      # Set to "false" to store every server's backups directly in one flat folder.
+      BACKUP_PRESERVE_STRUCTURE: "true"
+```
+
+- `BACKUP_PATH` must be an absolute path inside the container and must not be the filesystem root (`/`).
+- Leave `BACKUP_PATH` unset or commented out to keep backups inside your default server storage (`<base path>/.backups/`).
+- Relative backup paths are stored against `BACKUP_PATH`, so if you later move the dataset and update only the host side of the volume mount, existing backup records keep working without a database migration.
+- Symbolic links that resolve outside `BACKUP_PATH` (or `LOCAL_STORAGE_PATH`) and `..` path traversal are rejected.
+- Administrators can see the active backup location and directory mode at the top of **Admin → Backups**.
+
+### Directory structure switch (`BACKUP_PRESERVE_STRUCTURE`)
+
+| Setting | Default | Resulting layout |
+| --- | --- | --- |
+| `BACKUP_PRESERVE_STRUCTURE=true` | **on** (default) | Preserves the original backup directory structure (`<base path>/.backups/<server id>/<timestamp>-<kind>.zip`), even when `BACKUP_PATH` points to a different folder or dataset. |
+| `BACKUP_PRESERVE_STRUCTURE=false` | off | Flat single-folder mode: every server's backups go directly inside one folder (`<BACKUP_PATH>/<server id>-<timestamp>-<kind>.zip`, or `<base path>/.backups/<server id>-<timestamp>-<kind>.zip` when `BACKUP_PATH` is unset). |
+
+Accepted values to turn it off are `false`, `0`, `no`, and `off` (case-insensitive).
+
+Even in flat single-folder mode, every backup file is prefixed with its server ID and recorded in MongoDB under its own `serverId` and `ownerEmail`, so each server only lists, downloads, prunes, and deletes its own backups.
+
+> [!NOTE]
+> Switching `BACKUP_PATH` or `BACKUP_PRESERVE_STRUCTURE` only affects **new** backups. Existing backup records keep their recorded location and relative path, so they remain downloadable and deletable as long as their configured root is still mounted. In flat mode, deleting a server removes only that server's backup files and never deletes the shared backup folder.
 
 > [!WARNING]
-> Backups live on the same storage as the servers. They protect against mistakes, not against losing the disk. Copy the `.backups` folder somewhere else (another disk, another machine) if you need that.
+> Without `BACKUP_PATH`, backups live on the same storage as the servers. They protect against mistakes, not against losing the disk. Mount `BACKUP_PATH` on a separate dataset/disk or copy the backup folder somewhere else if you need disk-failure protection.
 
 ## Deleting a server
 

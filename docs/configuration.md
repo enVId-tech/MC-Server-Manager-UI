@@ -42,6 +42,13 @@ All configuration is through environment variables (`.env.local` when running fr
 | `DELETE_SERVER_FOLDERS` | `true` deletes folders when a server is removed; `false` renames them with `DELETED_`. |
 | `MAX_WORLD_UPLOAD_MB` | Largest world zip accepted (default 4096). |
 
+## Backups
+
+| Variable | Purpose |
+| --- | --- |
+| `BACKUP_PATH` | Optional absolute folder where all server backups are stored (for example a Docker volume mounted at `/data/backups` from a separate TrueNAS dataset). Unset keeps backups inside server storage. |
+| `BACKUP_PRESERVE_STRUCTURE` | `true` (default) preserves `<base path>/.backups/<server id>/` even inside a custom `BACKUP_PATH`. Set to `false` (`0`, `no`, `off`) to put every server's backups directly into a single flat folder. |
+
 ## Containers
 
 | Variable | Purpose |

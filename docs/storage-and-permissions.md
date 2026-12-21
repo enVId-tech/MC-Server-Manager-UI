@@ -58,3 +58,7 @@ docker run --rm --user 3000:3000 -v /mnt/pool/dataset/minecraft:/data alpine sh 
 ## Folders outside the storage folder
 
 Existing servers or a proxy elsewhere on the host must be listed in `IMPORT_SCAN_PATHS` and mounted into the app container. A folder the app cannot see is not detected. See [Existing servers](/docs/existing-servers).
+
+## Backups on a separate dataset
+
+To put server backups on another disk or TrueNAS dataset instead of inside the server storage folder, mount it into the app container and set `BACKUP_PATH` in `docker-compose.yml`. By default, `BACKUP_PRESERVE_STRUCTURE` is `"true"` so the original `<base path>/.backups/<server id>/` layout is preserved inside the new directory; set it to `"false"` to store every server's backups inside one flat folder. See [Automatic backups](/docs/backups).
