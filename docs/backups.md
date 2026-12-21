@@ -51,6 +51,7 @@ The **Default rule** card applies to every server without a rule of its own:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | **Back up servers automatically** | on | Turns the schedule on or off for all servers that follow the default. |
+| **Use incremental snapshots** | on | Stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip. |
 | **Hours between backups** | 24 | From 1 hour to 30 days (720 hours). |
 | **Automatic backups kept** | 7 | The newest this many automatic backups per server stay; older ones are deleted. |
 
@@ -77,7 +78,10 @@ In **Admin → Backups** (both the quick **Back up now** button on each table ro
 
 ## How incremental snapshots work
 
-Instead of recreating and storing a full copy of the world every time, backups are stored as a ZFS-style **incremental snapshot chain**:
+By default (**Use incremental snapshots** is **on** in **Admin → Backups → Default rule**), backups are stored as a ZFS-style **incremental snapshot chain** instead of recreating and storing a full copy of the world every time. Administrators can turn this toggle **off** inside the website at any time to switch back to saving each backup wholly as a standalone zip:
+
+- Existing incremental snapshot chains remain downloadable and safely prunable even after turning snapshots off.
+- When snapshots are turned back on, the next backup after a standalone zip starts a fresh **Base** chain.
 
 1. **Base snapshot (`Base`)**: The first backup in a chain stores a full snapshot zip of all included files.
 2. **Incremental snapshots (`Snapshot`)**: Every subsequent backup only stores the files that were **added or modified** since the previous snapshot, plus a record of any deleted files.
