@@ -6,8 +6,9 @@ import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../admin.module.scss';
 import { adminSend, useAdminData } from './shared';
 
-interface Policy { enabled: boolean; intervalHours: number; keep: number; source: 'default' | 'custom' | 'off' }
-interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number }
+type BackupScope = 'worlds' | 'full';
+interface Policy { enabled: boolean; intervalHours: number; keep: number; source: 'default' | 'custom' | 'off'; scope: BackupScope }
+interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: BackupScope }
 
 interface BackupsData {
     defaults: { enabled: boolean; intervalHours: number; keep: number };
@@ -18,7 +19,7 @@ interface BackupsData {
     }>;
 }
 
-interface BackupItem { id: string; kind: 'auto' | 'manual'; fileName: string; sizeBytes: number; createdAt: string }
+interface BackupItem { id: string; kind: 'auto' | 'manual'; scope?: BackupScope; fileName: string; sizeBytes: number; createdAt: string }
 
 function formatSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -59,7 +60,7 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
             <div className={styles.cardHeader}>
                 <div>
                     <h2>Default rule</h2>
-                    <p className={styles.hint}>Followed by every server that has no rule of its own. Backups leave out every proxy secret and key, like the download of a server does. Users can download their backups but cannot change any rule.</p>
+                    <p className={styles.hint}>Followed by every server that has no rule of its own. Backups only include worlds and their dimensions by default; full-server backups must be enabled per server by an administrator. Proxy secrets and keys are always stripped. Users can download their backups but cannot change any rule.</p>
                 </div>
                 <button className={`${styles.btn} ${styles.primary}`} disabled={saving} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
             </div>
@@ -87,6 +88,8 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const [mode, setMode] = useState<RawPolicy['mode']>(server.rawPolicy.mode);
     const [hours, setHours] = useState(String(server.rawPolicy.intervalHours ?? defaults.intervalHours));
     const [keep, setKeep] = useState(String(server.rawPolicy.keep ?? defaults.keep));
+    const [scope, setScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
+    const [manualScope, setManualScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
     const [busy, setBusy] = useState<string | null>(null);
     const [backups, setBackups] = useState<BackupItem[] | null>(null);
 
@@ -104,17 +107,18 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const url = '/api/server/backups';
     const saveRule = async () => {
         setBusy('rule');
-        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'policy', mode, intervalHours: Number(hours), keep: Number(keep) });
+        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'policy', mode, intervalHours: Number(hours), keep: Number(keep), scope });
         setBusy(null);
         showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? `The rule of ${server.serverName} is saved.` : body.message ?? 'The rule could not be saved.' });
+        if (ok) setManualScope(scope);
         onChanged();
         await loadBackups();
     };
 
     const backupNow = async () => {
         setBusy('create');
-        showNotification({ type: 'info', title: 'Backups', message: `Backing up ${server.serverName}. Large servers can take a few minutes.` });
-        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'create' });
+        showNotification({ type: 'info', title: 'Backups', message: `Backing up ${server.serverName} (${manualScope === 'full' ? 'full server' : 'worlds & dimensions'}). Large servers can take a few minutes.` });
+        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'create', scope: manualScope });
         setBusy(null);
         showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? 'The backup is ready.' : body.message ?? 'The backup failed.' });
         onChanged();
@@ -152,6 +156,17 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                         <option value="off">No automatic backups</option>
                     </select>
                 </label>
+                <label className={styles.field}>What is backed up
+                    <select className={styles.input} value={scope} onChange={event => setScope(event.target.value as BackupScope)}>
+                        <option value="worlds">Worlds and dimensions only (default)</option>
+                        <option value="full">Entire server (plugins, mods, configs, worlds)</option>
+                    </select>
+                    <span className={styles.hint}>
+                        {scope === 'full'
+                            ? 'Full-server backups are enabled only for this server and use more disk space.'
+                            : 'Backs up discovered worlds and all associated dimensions (Nether, End, custom/modded).'}
+                    </span>
+                </label>
                 {mode === 'custom' && (
                     <>
                         <label className={styles.field}>Hours between backups
@@ -163,22 +178,34 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                     </>
                 )}
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', margin: '0.75rem 0' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', margin: '0.75rem 0' }}>
                 <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null} onClick={() => void saveRule()}>{busy === 'rule' ? 'Saving…' : 'Save rule'}</button>
+                <select
+                    className={styles.input}
+                    style={{ width: 'auto', minWidth: '12rem' }}
+                    value={manualScope}
+                    onChange={event => setManualScope(event.target.value as BackupScope)}
+                    aria-label="Scope for manual backup"
+                >
+                    <option value="worlds">Run now: worlds only</option>
+                    <option value="full">Run now: full server</option>
+                </select>
                 <button className={styles.btn} disabled={busy !== null || server.running} onClick={() => void backupNow()}>{busy === 'create' || server.running ? 'Backing up…' : 'Back up now'}</button>
             </div>
+            <p className={styles.hint} style={{ marginBottom: '0.75rem' }}>Administrators can trigger a manual backup at any time regardless of this server&apos;s schedule.</p>
 
             <h3>Backups ({backups?.length ?? '…'})</h3>
             {backups?.length === 0 && <p className={styles.mutedText}>No backups yet.</p>}
             {backups && backups.length > 0 && (
                 <div className={styles.tableWrap}>
                     <table className={styles.table}>
-                        <thead><tr><th>Made</th><th>Kind</th><th>Size</th><th /></tr></thead>
+                        <thead><tr><th>Made</th><th>Kind</th><th>Scope</th><th>Size</th><th /></tr></thead>
                         <tbody>
                             {backups.map(item => (
                                 <tr key={item.id}>
                                     <td>{new Date(item.createdAt).toLocaleString()}</td>
                                     <td>{item.kind === 'auto' ? 'Automatic' : 'By an administrator'}</td>
+                                    <td><span className={styles.badge}>{item.scope === 'worlds' ? 'Worlds only' : 'Full server'}</span></td>
                                     <td>{formatSize(item.sizeBytes)}</td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
@@ -195,9 +222,11 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
 }
 
 export default function BackupsSection() {
+    const { showNotification } = useNotifications();
     const backups = useAdminData<BackupsData>('/api/admin/backups');
     const [search, setSearch] = useState('');
     const [selected, setSelected] = useState<string | null>(null);
+    const [runningServerId, setRunningServerId] = useState<string | null>(null);
 
     const servers = useMemo(() => {
         const term = search.trim().toLowerCase();
@@ -205,12 +234,21 @@ export default function BackupsSection() {
     }, [backups.data, search]);
     const current = backups.data?.servers.find(server => server.uniqueId === selected);
 
+    const triggerNow = async (server: BackupsData['servers'][number]) => {
+        setRunningServerId(server.uniqueId);
+        showNotification({ type: 'info', title: 'Backups', message: `Backing up ${server.serverName} (${server.policy.scope === 'full' ? 'full server' : 'worlds & dimensions'}).` });
+        const { ok, body } = await adminSend('/api/server/backups', 'POST', { uniqueId: server.uniqueId, action: 'create' });
+        setRunningServerId(null);
+        showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? `${server.serverName} backed up.` : body.message ?? 'The backup failed.' });
+        void backups.reload();
+    };
+
     return (
         <>
             <div className={styles.pageHeader}>
                 <div>
                     <h1>Backups</h1>
-                    <p>Every server is backed up on a schedule. The rules are set here and nowhere else: users can only download their backups.</p>
+                    <p>Every server backs up worlds and dimensions by default. Administrators can trigger backups or change rules and full-server scope for any server here or on the server&apos;s own Backups tab.</p>
                 </div>
                 <div className={styles.headerActions}>
                     <button className={styles.btn} onClick={() => void backups.reload()} disabled={backups.loading}>Refresh</button>
@@ -238,7 +276,7 @@ export default function BackupsSection() {
                         <div className={styles.tableWrap}>
                             <table className={styles.table}>
                                 <thead>
-                                    <tr><th>Server</th><th>Owner</th><th>Rule</th><th>Last backup</th><th>Backups</th><th /></tr>
+                                    <tr><th>Server</th><th>Owner</th><th>Rule</th><th>Scope</th><th>Last backup</th><th>Backups</th><th /></tr>
                                 </thead>
                                 <tbody>
                                     {servers.map(server => (
@@ -246,12 +284,16 @@ export default function BackupsSection() {
                                             <td>{server.serverName}{server.lastBackupError && <span className={`${styles.badge} ${styles.bad}`} style={{ marginLeft: '0.4rem' }}>failed</span>}</td>
                                             <td>{server.owner}</td>
                                             <td>{ruleText(server.policy)}{server.policy.source === 'custom' && <span className={styles.badge} style={{ marginLeft: '0.4rem' }}>own rule</span>}{server.policy.source === 'off' && <span className={styles.badge} style={{ marginLeft: '0.4rem' }}>server off</span>}</td>
+                                            <td><span className={styles.badge}>{server.policy.scope === 'full' ? 'Full server' : 'Worlds only'}</span></td>
                                             <td>{server.lastBackupAt ? new Date(server.lastBackupAt).toLocaleString() : 'never'}</td>
                                             <td>{server.count} · {formatSize(server.bytes)}</td>
-                                            <td><button className={`${styles.btn} ${styles.small}`} onClick={() => setSelected(selected === server.uniqueId ? null : server.uniqueId)}>{selected === server.uniqueId ? 'Close' : 'Manage'}</button></td>
+                                            <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
+                                                <button className={`${styles.btn} ${styles.small}`} disabled={runningServerId !== null || server.running} onClick={() => void triggerNow(server)}>{runningServerId === server.uniqueId || server.running ? 'Backing up…' : 'Back up now'}</button>
+                                                <button className={`${styles.btn} ${styles.small}`} onClick={() => setSelected(selected === server.uniqueId ? null : server.uniqueId)}>{selected === server.uniqueId ? 'Close' : 'Manage'}</button>
+                                            </td>
                                         </tr>
                                     ))}
-                                    {servers.length === 0 && <tr><td colSpan={6} className={styles.mutedText}>No servers match.</td></tr>}
+                                    {servers.length === 0 && <tr><td colSpan={7} className={styles.mutedText}>No servers match.</td></tr>}
                                 </tbody>
                             </table>
                         </div>
