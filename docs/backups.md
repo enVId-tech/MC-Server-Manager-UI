@@ -6,15 +6,30 @@ Every server is backed up automatically. Users can download any backup of their 
 
 Open a server and choose the **Backups** tab.
 
-- The rule the server follows ("every day, the newest 7 are kept"), the time of the last backup and when the next one is due.
-- The list of backups with their date, size and whether they were made automatically or by an administrator.
-- A **Download** button on every backup. The download is a zip of the server folder.
+- The rule the server follows ("every day, the newest 7 are kept"), whether it backs up **Worlds and dimensions only** or the **Entire server**, the time of the last backup, and when the next one is due.
+- The list of backups with their date, scope (**Worlds only** or **Full server**), size, and whether they were made automatically or by an administrator.
+- A **Download** button on every backup. The download is a zip of the backed-up folders.
 
-The tab has no settings. Users cannot change the schedule, make a backup by hand or delete one, and neither is there a way to do it from a server's own page, even for administrators: everything that changes backups lives in the admin panel. The **Backup** button on the server page still downloads the server as it is right now.
+For **regular users**, the tab has no settings: users cannot change the schedule, change backup scope, make a backup by hand, or delete one. **Administrators** see full backup controls right inside the server's **Backups** tab as well as in **Admin → Backups**, and can trigger manual backups or change settings for any server at any time—even when that server's automatic backup job is turned off. The **Backup** button on the server page still downloads the server as it is right now.
+
+## What is included (worlds only by default)
+
+By default, every backup (both automatic and manual) only backs up **worlds and their associated dimensions**, not the whole server:
+
+- The main world from `server.properties` (`level-name`, default `world`) and Bukkit/Paper/Spigot/Purpur split dimensions (`<name>_nether`, `<name>_the_end`).
+- Any nested dimension folders inside a world (`DIM-1`, `DIM1`, `dimensions/` for MC 26.1+, datapacks, and modded dimensions).
+- Additional/multi-world folders (folders containing `level.dat` / `level.dat_old` or dimension markers such as `region`, `DIM-1`, `DIM1`, `dimensions`, `entities`, `poi`), including worlds stored inside `bukkit.yml`'s `settings.world-container` directory.
+- Server binaries, `plugins/`, `mods/`, `config/`, `logs/`, `cache/`, and `backups/` are left out.
+
+To back up the **entire server** (worlds plus plugins, mods, configs, and server files), an administrator must explicitly enable **Entire server** on a **server-by-server basis**—in **Admin → Backups → Manage** or in the server's own **Backups** tab. Enabling full-server backups for one server never changes any other server.
+
+Administrators can also pick a one-off scope (**Run now: worlds only** or **Run now: full server**) when triggering a manual backup.
+
+If a world-only backup runs on a server that has no world folders yet (for example, before its first start), it fails with a message explaining that no world folders were found.
 
 ## What a backup leaves out
 
-A backup contains the same files as the server download and never anything that belongs to the proxy network or the platform:
+Full-server backups (and any text files inside a world-only backup) never contain anything that belongs to the proxy network or the platform:
 
 - forwarding secrets, `velocity.toml`, BungeeGuard, Geyser and Floodgate files and keys, and the forwarding mods' configs,
 - the proxy settings inside `paper-global.yml`, `spigot.yml` and `server.properties` are switched back to normal (`online-mode`, `bungeecord`, `velocity` enabled) and the RCON password and bind address are blanked,
@@ -27,7 +42,7 @@ On top of that, the manager looks for the **actual secrets** of this installatio
 
 ## Rules (administrators)
 
-Backup rules are changed in **Admin → Backups**, and only there.
+Backup rules and per-server scopes can be changed in **Admin → Backups** or directly in a server's **Backups** tab (admin-only controls).
 
 ### The default for all servers
 
@@ -39,19 +54,26 @@ The **Default rule** card applies to every server without a rule of its own:
 | **Hours between backups** | 24 | From 1 hour to 30 days (720 hours). |
 | **Automatic backups kept** | 7 | The newest this many automatic backups per server stay; older ones are deleted. |
 
-### A rule for one server
+There is no global toggle to force full-server backups: every server defaults to **Worlds and dimensions only** until an administrator enables **Entire server** on that specific server.
 
-The **Servers** table lists every server with the rule it follows, its last backup and how many backups it has. **Manage** opens one server, where you choose:
+### A rule and scope for one server
+
+The **Servers** table lists every server with the rule it follows, its scope (**Worlds only** or **Full server**), its last backup, and how many backups it has. **Manage** opens one server (the same controls appear inside the server's **Backups** tab for administrators), where you choose:
 
 - **Follow the default**,
 - **Its own interval and number of copies**, for example every 6 hours keeping 12 for a busy server, or weekly keeping 4 for a quiet one,
 - **No automatic backups**.
 
-A server's rule only applies to that server and does not change the default.
+And independently of the schedule mode, you choose **What is backed up**:
+
+- **Worlds and dimensions only (default)**, or
+- **Entire server (plugins, mods, configs, worlds)**.
+
+A server's rule and scope only apply to that server and do not change any other server or the default.
 
 ### Back up now, download and delete
 
-In the same panel administrators can make a backup at once (**Back up now**), download any backup and delete any backup. Backups made by hand are never deleted automatically, so they stay until an administrator removes them. When a server's rule keeps fewer copies than it has, the oldest automatic ones are removed.
+In **Admin → Backups** (both the quick **Back up now** button on each table row and the **Manage** panel) or in a server's own **Backups** tab, administrators can trigger a backup immediately for **any server at any time**—regardless of whether its automatic backup job is enabled, paused, set to **No automatic backups**, or `BACKGROUND_JOBS=false`. Administrators can also choose a one-off scope (**worlds only** or **full server**) for the manual run, download any backup, and delete any backup. Backups made by hand are never deleted automatically, so they stay until an administrator removes them. When a server's rule keeps fewer copies than it has, the oldest automatic ones are removed.
 
 ## How it runs
 
