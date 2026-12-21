@@ -6,14 +6,26 @@ import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../dashboard.module.scss';
 
 type BackupScope = 'worlds' | 'full';
+type BackupSnapshotType = 'base' | 'delta' | 'full';
 
 interface BackupItem {
     id: string;
     kind: 'auto' | 'manual';
     scope?: BackupScope;
+    snapshotType?: BackupSnapshotType;
     fileName: string;
     sizeBytes: number;
+    totalSizeBytes?: number | null;
+    fileCount?: number | null;
+    changedFiles?: number | null;
+    deletedFiles?: number | null;
     createdAt: string;
+}
+
+function snapshotLabel(type?: BackupSnapshotType): string {
+    if (type === 'base') return 'Base snapshot';
+    if (type === 'delta') return 'Incremental snapshot';
+    return 'Full backup';
 }
 
 interface RawPolicy {
@@ -215,7 +227,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         Last backup error: {data.lastBackupError}
                     </div>
                 )}
-                <p>Backups leave out everything that belongs to the proxy network, such as forwarding secrets and keys, like the download of the server does.{isAdmin ? '' : ' Administrators manage the schedule and scope.'}</p>
+                <p>Backups are stored as incremental snapshots: only files changed since the previous snapshot are saved, and downloading stitches the full folder back together automatically. Proxy secrets and keys are always excluded.{isAdmin ? '' : ' Administrators manage the schedule and scope.'}</p>
 
                 {isAdmin && (
                     <div style={{ marginTop: '1.1rem', paddingTop: '1rem', borderTop: '1px solid rgba(148, 163, 184, 0.16)', display: 'grid', gap: '0.75rem' }}>
@@ -295,9 +307,17 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                     <div key={item.id} className={styles.addressRow}>
                         <div>
                             <span className={styles.addressLabel}>
-                                {item.kind === 'auto' ? 'Automatic' : 'Made by an administrator'} · {item.scope === 'worlds' ? 'Worlds only' : 'Full server'}
+                                {item.kind === 'auto' ? 'Automatic' : 'Made by an administrator'} · {snapshotLabel(item.snapshotType)} · {item.scope === 'worlds' ? 'Worlds only' : 'Full server'}
                             </span>
-                            <span>{new Date(item.createdAt).toLocaleString()} · <span className={styles.mono}>{formatSize(item.sizeBytes)}</span></span>
+                            <span>
+                                {new Date(item.createdAt).toLocaleString()} · <span className={styles.mono}>{formatSize(item.sizeBytes)}</span>
+                                {item.snapshotType === 'delta' && item.totalSizeBytes !== null && item.totalSizeBytes !== undefined && (
+                                    <> ({formatSize(item.totalSizeBytes)} full)</>
+                                )}
+                                {item.snapshotType === 'delta' && item.changedFiles !== null && item.changedFiles !== undefined && (
+                                    <> · +{item.changedFiles} changed{item.deletedFiles ? `, -${item.deletedFiles} deleted` : ''}</>
+                                )}
+                            </span>
                         </div>
                         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                             <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>

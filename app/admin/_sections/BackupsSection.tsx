@@ -19,7 +19,26 @@ interface BackupsData {
     }>;
 }
 
-interface BackupItem { id: string; kind: 'auto' | 'manual'; scope?: BackupScope; fileName: string; sizeBytes: number; createdAt: string }
+type BackupSnapshotType = 'base' | 'delta' | 'full';
+interface BackupItem {
+    id: string;
+    kind: 'auto' | 'manual';
+    scope?: BackupScope;
+    snapshotType?: BackupSnapshotType;
+    fileName: string;
+    sizeBytes: number;
+    totalSizeBytes?: number | null;
+    fileCount?: number | null;
+    changedFiles?: number | null;
+    deletedFiles?: number | null;
+    createdAt: string;
+}
+
+function snapshotLabel(type?: BackupSnapshotType): string {
+    if (type === 'base') return 'Base';
+    if (type === 'delta') return 'Snapshot';
+    return 'Full';
+}
 
 function formatSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -199,14 +218,29 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
             {backups && backups.length > 0 && (
                 <div className={styles.tableWrap}>
                     <table className={styles.table}>
-                        <thead><tr><th>Made</th><th>Kind</th><th>Scope</th><th>Size</th><th /></tr></thead>
+                        <thead><tr><th>Made</th><th>Kind</th><th>Type</th><th>Scope</th><th>Size</th><th /></tr></thead>
                         <tbody>
                             {backups.map(item => (
                                 <tr key={item.id}>
                                     <td>{new Date(item.createdAt).toLocaleString()}</td>
                                     <td>{item.kind === 'auto' ? 'Automatic' : 'By an administrator'}</td>
+                                    <td>
+                                        <span className={styles.badge}>{snapshotLabel(item.snapshotType)}</span>
+                                        {item.snapshotType === 'delta' && item.changedFiles !== null && item.changedFiles !== undefined && (
+                                            <span className={styles.hint} style={{ display: 'block' }}>
+                                                +{item.changedFiles} changed{item.deletedFiles ? `, -${item.deletedFiles} deleted` : ''}
+                                            </span>
+                                        )}
+                                    </td>
                                     <td><span className={styles.badge}>{item.scope === 'worlds' ? 'Worlds only' : 'Full server'}</span></td>
-                                    <td>{formatSize(item.sizeBytes)}</td>
+                                    <td>
+                                        {formatSize(item.sizeBytes)}
+                                        {item.snapshotType === 'delta' && item.totalSizeBytes !== null && item.totalSizeBytes !== undefined && (
+                                            <span className={styles.hint} style={{ display: 'block' }}>
+                                                {formatSize(item.totalSizeBytes)} full
+                                            </span>
+                                        )}
+                                    </td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
                                         <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
