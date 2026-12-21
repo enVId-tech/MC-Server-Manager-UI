@@ -75,6 +75,19 @@ A server's rule and scope only apply to that server and do not change any other 
 
 In **Admin → Backups** (both the quick **Back up now** button on each table row and the **Manage** panel) or in a server's own **Backups** tab, administrators can trigger a backup immediately for **any server at any time**—regardless of whether its automatic backup job is enabled, paused, set to **No automatic backups**, or `BACKGROUND_JOBS=false`. Administrators can also choose a one-off scope (**worlds only** or **full server**) for the manual run, download any backup, and delete any backup. Backups made by hand are never deleted automatically, so they stay until an administrator removes them. When a server's rule keeps fewer copies than it has, the oldest automatic ones are removed.
 
+## How incremental snapshots work
+
+Instead of recreating and storing a full copy of the world every time, backups are stored as a ZFS-style **incremental snapshot chain**:
+
+1. **Base snapshot (`Base`)**: The first backup in a chain stores a full snapshot zip of all included files.
+2. **Incremental snapshots (`Snapshot`)**: Every subsequent backup only stores the files that were **added or modified** since the previous snapshot, plus a record of any deleted files.
+   - Large unchanged files (64 KB and bigger, such as untouched `.mca` region files) skip re-reading, re-hashing, and re-compressing when their size and modification time are unchanged.
+   - Small critical files (under 64 KB, such as `level.dat`, `playerdata`, and configs) are always SHA-256 hashed so even same-millisecond changes are captured.
+   - Manifests are stored gzip-compressed in MongoDB (`backup_manifest`) so the backup directory contains only `.zip` files.
+3. **Rolling forward on deletion / retention limit**: When the oldest base snapshot is pruned (or deleted manually), its zip is folded into the next snapshot in the chain—overlaying the next snapshot's changes and applying its deletions—so the next snapshot becomes the new **Base**. Deleting a middle snapshot folds it into its immediate child the same way, so no later snapshot ever loses a file or deletion. Old backups are only removed **after** the merged zip and manifest are safely saved.
+4. **Downloading**: Downloading a **Base** (or legacy **Full**) backup streams the zip straight from storage. Downloading an **Incremental** snapshot stitches together `[base, ..., snapshot]` into one complete downloadable zip on the fly.
+5. **Separate chains by scope and storage root**: Switching a server between **Worlds only** and **Full server** (or switching between default storage and a custom `BACKUP_PATH`) starts a fresh base chain without mixing or breaking older snapshots. Legacy backups created before incremental snapshots remain standalone downloadable **Full** backups.
+
 ## How it runs
 
 A job inside the app checks every ten minutes which servers are due: the time since the last backup is at least the interval. At most two backups are started per check, so many servers do not all read the disk at once, and a server that has never been backed up is due straight away. If a backup fails, the reason is shown to administrators in the Backups tab and it is tried again after at most an hour.
