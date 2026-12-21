@@ -10,11 +10,21 @@ import { adminSend, useAdminData } from './shared';
 
 type BackupScope = 'worlds' | 'full';
 type BackupRunMode = 'incremental' | 'base' | 'full';
+type BackupEngine = 'binary-diff' | 'chunk-dedup' | 'file-zip';
+type ServerBackupEngineSetting = 'default' | BackupEngine;
+
+function engineLabel(engine?: BackupEngine): string {
+    if (engine === 'binary-diff') return '1. Binary diffs';
+    if (engine === 'chunk-dedup') return '2. Chunk dedup';
+    return '3. File-level zips';
+}
+
 interface Policy {
     enabled: boolean;
     intervalHours: number;
     keep: number;
     incremental: boolean;
+    engine: BackupEngine;
     scheduleMode: BackupScheduleMode;
     schedules: BackupScheduleRule[];
     source: 'default' | 'custom' | 'off';
@@ -25,6 +35,7 @@ interface RawPolicy {
     intervalHours?: number;
     keep?: number;
     scope?: BackupScope;
+    engine?: ServerBackupEngineSetting;
     scheduleMode?: BackupScheduleMode;
     schedules?: BackupScheduleRule[];
 }
@@ -35,6 +46,7 @@ interface BackupsData {
         intervalHours: number;
         keep: number;
         incremental: boolean;
+        engine: BackupEngine;
         scheduleMode: BackupScheduleMode;
         schedules: BackupScheduleRule[];
     };
@@ -51,6 +63,7 @@ interface BackupItem {
     kind: 'auto' | 'manual';
     scope?: BackupScope;
     snapshotType?: BackupSnapshotType;
+    engine?: BackupEngine;
     fileName: string;
     sizeBytes: number;
     totalSizeBytes?: number | null;
@@ -95,6 +108,7 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
     const { showNotification } = useNotifications();
     const [enabled, setEnabled] = useState(data.enabled);
     const [incremental, setIncremental] = useState(data.incremental);
+    const [engine, setEngine] = useState<BackupEngine>(data.engine ?? 'file-zip');
     const [hours, setHours] = useState(String(data.intervalHours));
     const [scheduleMode, setScheduleMode] = useState<BackupScheduleMode>(data.scheduleMode ?? 'interval');
     const [schedules, setSchedules] = useState<BackupScheduleRule[]>(data.schedules ?? []);
@@ -106,7 +120,7 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
         const response = await fetch('/api/admin/backups', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled, incremental, intervalHours: Number(hours), keep: Number(keep), scheduleMode, schedules }),
+            body: JSON.stringify({ enabled, incremental, engine, intervalHours: Number(hours), keep: Number(keep), scheduleMode, schedules }),
         });
         const body = await response.json().catch(() => ({}));
         setSaving(false);
@@ -131,6 +145,14 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
                 <label className={styles.field}>
                     <span><input type="checkbox" checked={incremental} onChange={event => setIncremental(event.target.checked)} /> Use incremental snapshots</span>
                     <span className={styles.hint}>Enabled by default: stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip.</span>
+                </label>
+                <label className={styles.field}>Default snapshot engine
+                    <select className={styles.input} value={engine} onChange={event => setEngine(event.target.value as BackupEngine)}>
+                        <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
+                        <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
+                        <option value="file-zip">3. File-level incremental zips (default)</option>
+                    </select>
+                    <span className={styles.hint}>Can be overridden per server. Downloads always produce a standard zip regardless of engine.</span>
                 </label>
                 <label className={styles.field}>Automatic backups kept
                     <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
@@ -168,6 +190,7 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const [schedules, setSchedules] = useState<BackupScheduleRule[]>(server.rawPolicy.schedules ?? defaults.schedules ?? []);
     const [keep, setKeep] = useState(String(server.rawPolicy.keep ?? defaults.keep));
     const [scope, setScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
+    const [engine, setEngine] = useState<ServerBackupEngineSetting>(server.rawPolicy.engine ?? 'default');
     const [manualScope, setManualScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
     const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [busy, setBusy] = useState<string | null>(null);
@@ -194,6 +217,7 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
             intervalHours: Number(hours),
             keep: Number(keep),
             scope,
+            engine,
             scheduleMode,
             schedules,
         });
@@ -267,6 +291,14 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                             : 'Backs up discovered worlds and all associated dimensions (Nether, End, custom/modded).'}
                     </span>
                 </label>
+                <label className={styles.field}>Snapshot engine (this server)
+                    <select className={styles.input} value={engine} onChange={event => setEngine(event.target.value as ServerBackupEngineSetting)}>
+                        <option value="default">Follow global default ({engineLabel(defaults.engine)})</option>
+                        <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
+                        <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
+                        <option value="file-zip">3. File-level incremental zips</option>
+                    </select>
+                </label>
                 {mode === 'custom' && (
                     <label className={styles.field}>Automatic backups kept
                         <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
@@ -332,7 +364,8 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                                     <td>{new Date(item.createdAt).toLocaleString()}</td>
                                     <td>{item.kind === 'auto' ? 'Automatic' : 'By an administrator'}</td>
                                     <td>
-                                        <span className={styles.badge}>{snapshotLabel(item.snapshotType)}</span>
+                                        <span className={styles.badge}>{snapshotLabel(item.snapshotType)}</span>{' '}
+                                        <span className={styles.badge}>{engineLabel(item.engine)}</span>
                                         {item.snapshotType === 'delta' && item.changedFiles !== null && item.changedFiles !== undefined && (
                                             <span className={styles.hint} style={{ display: 'block' }}>
                                                 +{item.changedFiles} changed{item.deletedFiles ? `, -${item.deletedFiles} deleted` : ''}

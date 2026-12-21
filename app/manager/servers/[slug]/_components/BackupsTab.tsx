@@ -10,12 +10,21 @@ import styles from '../dashboard.module.scss';
 type BackupScope = 'worlds' | 'full';
 type BackupSnapshotType = 'base' | 'delta' | 'full';
 type BackupRunMode = 'incremental' | 'base' | 'full';
+type BackupEngine = 'binary-diff' | 'chunk-dedup' | 'file-zip';
+type ServerBackupEngineSetting = 'default' | BackupEngine;
+
+function engineLabel(engine?: BackupEngine): string {
+    if (engine === 'binary-diff') return '1. Binary diffs';
+    if (engine === 'chunk-dedup') return '2. Chunk dedup';
+    return '3. File-level zips';
+}
 
 interface BackupItem {
     id: string;
     kind: 'auto' | 'manual';
     scope?: BackupScope;
     snapshotType?: BackupSnapshotType;
+    engine?: BackupEngine;
     fileName: string;
     sizeBytes: number;
     totalSizeBytes?: number | null;
@@ -36,6 +45,7 @@ interface RawPolicy {
     intervalHours?: number;
     keep?: number;
     scope?: BackupScope;
+    engine?: ServerBackupEngineSetting;
     scheduleMode?: BackupScheduleMode;
     schedules?: BackupScheduleRule[];
 }
@@ -48,6 +58,7 @@ interface BackupsResponse {
         intervalHours: number;
         keep: number;
         incremental: boolean;
+        engine: BackupEngine;
         scheduleMode: BackupScheduleMode;
         schedules: BackupScheduleRule[];
         source: 'default' | 'custom' | 'off';
@@ -59,6 +70,7 @@ interface BackupsResponse {
         intervalHours: number;
         keep: number;
         incremental: boolean;
+        engine: BackupEngine;
         scheduleMode: BackupScheduleMode;
         schedules: BackupScheduleRule[];
     };
@@ -103,6 +115,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const [schedules, setSchedules] = useState<BackupScheduleRule[]>([]);
     const [keep, setKeep] = useState('7');
     const [scope, setScope] = useState<BackupScope>('worlds');
+    const [engine, setEngine] = useState<ServerBackupEngineSetting>('default');
     const [manualScope, setManualScope] = useState<BackupScope>('worlds');
     const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [initializedFor, setInitializedFor] = useState<string | null>(null);
@@ -123,6 +136,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 setScheduleMode(raw.scheduleMode ?? body.defaults?.scheduleMode ?? 'interval');
                 setSchedules(raw.schedules ?? body.defaults?.schedules ?? []);
                 setScope(initialScope);
+                setEngine(raw.engine ?? 'default');
                 setManualScope(initialScope);
                 setInitializedFor(uniqueId);
             }
@@ -151,6 +165,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                     intervalHours: Number(hours),
                     keep: Number(keep),
                     scope,
+                    engine,
                     scheduleMode,
                     schedules,
                 }),
@@ -264,7 +279,9 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                     </div>
                     <div className={styles.kvRow}>
                         <span className={styles.kvKey}>Storage mode</span>
-                        <span className={styles.kvValue}>{policy.incremental ? 'Incremental snapshots' : 'Full standalone zips'}</span>
+                        <span className={styles.kvValue}>
+                            {policy.incremental ? `Incremental (${engineLabel(policy.engine)})` : 'Full standalone zips'}
+                        </span>
                     </div>
                     {policy.enabled && (
                         <div className={styles.kvRow}>
@@ -353,6 +370,16 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             </div>
                         )}
 
+                        <label className={styles.field}>
+                            <span>Snapshot engine (this server)</span>
+                            <select className={styles.select} value={engine} onChange={event => setEngine(event.target.value as ServerBackupEngineSetting)}>
+                                <option value="default">Follow global default ({engineLabel(defaults?.engine)})</option>
+                                <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
+                                <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
+                                <option value="file-zip">3. File-level incremental zips</option>
+                            </select>
+                        </label>
+
                         <div>
                             <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null} onClick={() => void savePolicy()}>
                                 <FaSave aria-hidden="true" /> {busy === 'policy' ? 'Saving…' : 'Save settings'}
@@ -397,9 +424,19 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 {data.backups.length === 0 && <div className={styles.empty}>No backups yet.</div>}
                 {data.backups.map(item => (
                     <div key={item.id} className={styles.addressRow}>
+                        <label className={styles.field}>
+                            <span>Snapshot engine (this server)</span>
+                            <select className={styles.select} value={engine} onChange={event => setEngine(event.target.value as ServerBackupEngineSetting)}>
+                                <option value="default">Follow global default ({engineLabel(defaults?.engine)})</option>
+                                <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
+                                <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
+                                <option value="file-zip">3. File-level incremental zips</option>
+                            </select>
+                        </label>
+
                         <div>
                             <span className={styles.addressLabel}>
-                                {item.kind === 'auto' ? 'Automatic' : 'Made by an administrator'} · {snapshotLabel(item.snapshotType)} · {item.scope === 'worlds' ? 'Worlds only' : 'Full server'}
+                                {item.kind === 'auto' ? 'Automatic' : 'Made by an administrator'} · {snapshotLabel(item.snapshotType)} · {engineLabel(item.engine)} · {item.scope === 'worlds' ? 'Worlds only' : 'Full server'}
                             </span>
                             <span>
                                 {new Date(item.createdAt).toLocaleString()} · <span className={styles.mono}>{formatSize(item.sizeBytes)}</span>
