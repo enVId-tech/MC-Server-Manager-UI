@@ -7,6 +7,7 @@ import styles from '../admin.module.scss';
 import { adminSend, useAdminData } from './shared';
 
 type BackupScope = 'worlds' | 'full';
+type BackupRunMode = 'incremental' | 'base' | 'full';
 interface Policy { enabled: boolean; intervalHours: number; keep: number; incremental: boolean; source: 'default' | 'custom' | 'off'; scope: BackupScope }
 interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: BackupScope }
 
@@ -118,6 +119,7 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const [keep, setKeep] = useState(String(server.rawPolicy.keep ?? defaults.keep));
     const [scope, setScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
     const [manualScope, setManualScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
+    const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [busy, setBusy] = useState<string | null>(null);
     const [backups, setBackups] = useState<BackupItem[] | null>(null);
 
@@ -145,8 +147,9 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
 
     const backupNow = async () => {
         setBusy('create');
-        showNotification({ type: 'info', title: 'Backups', message: `Backing up ${server.serverName} (${manualScope === 'full' ? 'full server' : 'worlds & dimensions'}). Large servers can take a few minutes.` });
-        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'create', scope: manualScope });
+        const typeText = manualType === 'base' ? 'base snapshot' : manualType === 'full' ? 'full standalone backup' : 'incremental snapshot';
+        showNotification({ type: 'info', title: 'Backups', message: `Backing up ${server.serverName} (${typeText}, ${manualScope === 'full' ? 'full server' : 'worlds & dimensions'}). Large servers can take a few minutes.` });
+        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'create', scope: manualScope, snapshotMode: manualType });
         setBusy(null);
         showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? 'The backup is ready.' : body.message ?? 'The backup failed.' });
         onChanged();
@@ -154,9 +157,12 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     };
 
     const remove = (item: BackupItem) => {
+        const baseNote = item.snapshotType === 'base'
+            ? ' If a newer incremental snapshot depends on this base, it will be merged into that snapshot first so later snapshots remain intact.'
+            : '';
         showConfirmDialog({
-            title: 'Delete backup',
-            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}? This cannot be undone.`,
+            title: item.snapshotType === 'base' ? 'Delete base snapshot' : 'Delete backup',
+            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}?${baseNote} This cannot be undone.`,
             confirmText: 'Delete',
             cancelText: 'Cancel',
             variant: 'danger',
@@ -208,19 +214,30 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
             </div>
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', margin: '0.75rem 0' }}>
                 <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null} onClick={() => void saveRule()}>{busy === 'rule' ? 'Saving…' : 'Save rule'}</button>
-                <select
-                    className={styles.input}
-                    style={{ width: 'auto', minWidth: '12rem' }}
-                    value={manualScope}
-                    onChange={event => setManualScope(event.target.value as BackupScope)}
-                    aria-label="Scope for manual backup"
-                >
-                    <option value="worlds">Run now: worlds only</option>
-                    <option value="full">Run now: full server</option>
-                </select>
-                <button className={styles.btn} disabled={busy !== null || server.running} onClick={() => void backupNow()}>{busy === 'create' || server.running ? 'Backing up…' : 'Back up now'}</button>
             </div>
-            <p className={styles.hint} style={{ marginBottom: '0.75rem' }}>Administrators can trigger a manual backup at any time regardless of this server&apos;s schedule.</p>
+
+            <div style={{ borderTop: '1px solid rgba(148, 163, 184, 0.16)', paddingTop: '0.9rem', margin: '0.9rem 0' }}>
+                <h3 style={{ marginBottom: '0.6rem' }}>Run backup now</h3>
+                <div className={styles.formGrid}>
+                    <label className={styles.field}>Backup type
+                        <select className={styles.input} value={manualType} onChange={event => setManualType(event.target.value as BackupRunMode)}>
+                            <option value="incremental">Incremental snapshot (default; base if none exists)</option>
+                            <option value="base">Base snapshot (starts a fresh chain)</option>
+                            <option value="full">Full standalone backup</option>
+                        </select>
+                    </label>
+                    <label className={styles.field}>Backup scope
+                        <select className={styles.input} value={manualScope} onChange={event => setManualScope(event.target.value as BackupScope)}>
+                            <option value="worlds">Worlds and dimensions only</option>
+                            <option value="full">Entire server</option>
+                        </select>
+                    </label>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', marginTop: '0.75rem' }}>
+                    <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null || server.running} onClick={() => void backupNow()}>{busy === 'create' || server.running ? 'Backing up…' : 'Back up now'}</button>
+                </div>
+                <p className={styles.hint} style={{ marginTop: '0.5rem' }}>Administrators can trigger a manual backup at any time regardless of this server&apos;s schedule. Incremental falls back to a base snapshot if no compatible chain exists yet.</p>
+            </div>
 
             <h3>Backups ({backups?.length ?? '…'})</h3>
             {backups?.length === 0 && <p className={styles.mutedText}>No backups yet.</p>}
@@ -252,7 +269,7 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                                     </td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
-                                        {item.snapshotType !== 'base' && item.snapshotType !== 'delta' && (
+                                        {item.snapshotType !== 'delta' && (
                                             <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
                                         )}
                                     </td>

@@ -5,7 +5,7 @@ import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeScope } from '@/lib/server/backups/settings';
-import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups } from '@/lib/server/backups/service';
+import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
 async function resolve(request: NextRequest, identifier: string | null | undefined) {
@@ -65,9 +65,14 @@ export async function GET(request: NextRequest) {
     }
 }
 
+function normalizeRunMode(value: unknown): BackupRunMode | null {
+    if (value === 'incremental' || value === 'base' || value === 'full') return value;
+    return null;
+}
+
 /**
  * POST /api/server/backups  administrators only
- *   { uniqueId, action: 'create', scope? }                                  make a backup now (regardless of schedule)
+ *   { uniqueId, action: 'create', scope?, snapshotMode? }                   make a backup now (regardless of schedule)
  *   { uniqueId, action: 'policy', mode?, intervalHours?, keep?, scope? }    mode is default, custom or off; scope is worlds or full
  */
 export async function POST(request: NextRequest) {
@@ -95,7 +100,12 @@ export async function POST(request: NextRequest) {
             if (hasScope && !scopeOverride) {
                 return NextResponse.json({ message: 'Scope must be worlds or full.' }, { status: 400 });
             }
-            const backup = await createServerBackup(server, 'manual', scopeOverride ?? undefined);
+            const hasRunMode = body.snapshotMode !== undefined && body.snapshotMode !== null && body.snapshotMode !== '';
+            const snapshotModeOverride = hasRunMode ? normalizeRunMode(body.snapshotMode) : undefined;
+            if (hasRunMode && !snapshotModeOverride) {
+                return NextResponse.json({ message: 'Backup type must be incremental, base, or full.' }, { status: 400 });
+            }
+            const backup = await createServerBackup(server, 'manual', scopeOverride ?? undefined, snapshotModeOverride ?? undefined);
             return NextResponse.json({
                 success: true,
                 backup: {
@@ -133,9 +143,9 @@ export async function DELETE(request: NextRequest) {
         const id = url.searchParams.get('id') ?? '';
         const backup = /^[a-f0-9]{24}$/i.test(id) ? await Backup.findOne({ _id: id, serverId: found.server.uniqueId }) : null;
         if (!backup) return NextResponse.json({ message: 'Backup not found.' }, { status: 404 });
-        if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+        if (backup.snapshotType === 'delta') {
             return NextResponse.json(
-                { message: 'Incremental snapshots cannot be deleted manually. Only standalone full backups can be deleted.' },
+                { message: 'Incremental (delta) snapshots cannot be deleted manually. Only base snapshots and standalone full backups can be deleted.' },
                 { status: 400 },
             );
         }

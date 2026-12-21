@@ -1,12 +1,13 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FaArchive, FaClock, FaDownload, FaPlay, FaSave } from 'react-icons/fa';
+import { FaArchive, FaClock, FaDownload, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../dashboard.module.scss';
 
 type BackupScope = 'worlds' | 'full';
 type BackupSnapshotType = 'base' | 'delta' | 'full';
+type BackupRunMode = 'incremental' | 'base' | 'full';
 
 interface BackupItem {
     id: string;
@@ -62,12 +63,12 @@ function formatEvery(hours: number): string {
 }
 
 /**
- * The backups of a server. Users can only view and download backups (never delete them). Administrators can
- * also trigger backups at any time (regardless of schedule), change the schedule and retention, and switch
- * between world-only and full-server backups for this server. Deleting backups is restricted to Admin → Backups.
+ * The backups of a server. Regular users can only view and download backups (never delete them). Administrators can
+ * also trigger backups at any time (choosing incremental, base snapshot, or standalone full backup), change the
+ * schedule/retention/scope for this server, and delete base snapshots or standalone full backups.
  */
 export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
-    const { showNotification } = useNotifications();
+    const { showNotification, showConfirmDialog } = useNotifications();
     const [data, setData] = useState<BackupsResponse | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [busy, setBusy] = useState<string | null>(null);
@@ -76,6 +77,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const [keep, setKeep] = useState('7');
     const [scope, setScope] = useState<BackupScope>('worlds');
     const [manualScope, setManualScope] = useState<BackupScope>('worlds');
+    const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [initializedFor, setInitializedFor] = useState<string | null>(null);
 
     const load = useCallback(async () => {
@@ -132,16 +134,17 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
 
     const runBackupNow = async () => {
         setBusy('create');
+        const typeText = manualType === 'base' ? 'base snapshot' : manualType === 'full' ? 'full standalone backup' : 'incremental snapshot';
         showNotification({
             type: 'info',
             title: 'Backups',
-            message: `Starting backup (${manualScope === 'full' ? 'full server' : 'worlds & dimensions'}). Large servers can take a few minutes.`,
+            message: `Starting ${typeText} (${manualScope === 'full' ? 'full server' : 'worlds & dimensions'}). Large servers can take a few minutes.`,
         });
         try {
             const response = await fetch('/api/server/backups', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ uniqueId, action: 'create', scope: manualScope }),
+                body: JSON.stringify({ uniqueId, action: 'create', scope: manualScope, snapshotMode: manualType }),
             });
             const body = await response.json().catch(() => ({}));
             showNotification({
@@ -153,6 +156,34 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         } finally {
             setBusy(null);
         }
+    };
+
+    const deleteItem = (item: BackupItem) => {
+        const baseNote = item.snapshotType === 'base'
+            ? ' If a newer incremental snapshot depends on this base, it will be merged into that snapshot first so later snapshots remain intact.'
+            : '';
+        showConfirmDialog({
+            title: item.snapshotType === 'base' ? 'Delete base snapshot' : 'Delete backup',
+            message: `Delete the backup from ${new Date(item.createdAt).toLocaleString()}?${baseNote} This cannot be undone.`,
+            confirmText: 'Delete',
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy(`delete-${item.id}`);
+                try {
+                    const response = await fetch(`/api/server/backups?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`, { method: 'DELETE' });
+                    const body = await response.json().catch(() => ({}));
+                    showNotification({
+                        type: response.ok ? 'success' : 'error',
+                        title: 'Backups',
+                        message: response.ok ? 'Backup deleted.' : body.message ?? 'Could not delete backup.',
+                    });
+                    await load();
+                } finally {
+                    setBusy(null);
+                }
+            },
+        });
     };
 
     if (error) return <div className={`${styles.notice} ${styles.error}`}>{error}</div>;
@@ -258,25 +289,38 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             </div>
                         )}
 
-                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                        <div>
                             <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null} onClick={() => void savePolicy()}>
                                 <FaSave aria-hidden="true" /> {busy === 'policy' ? 'Saving…' : 'Save settings'}
                             </button>
-                            <select
-                                className={styles.select}
-                                style={{ width: 'auto', minWidth: '12rem' }}
-                                value={manualScope}
-                                onChange={event => setManualScope(event.target.value as BackupScope)}
-                                aria-label="Scope for immediate backup"
-                            >
-                                <option value="worlds">Run now: worlds only</option>
-                                <option value="full">Run now: full server</option>
-                            </select>
-                            <button className={styles.btn} disabled={busy !== null || data.running} onClick={() => void runBackupNow()}>
-                                <FaPlay aria-hidden="true" /> {busy === 'create' || data.running ? 'Backing up…' : 'Back up now'}
-                            </button>
                         </div>
-                        <p className={styles.muted}>Manual backups run immediately even if automatic backups are turned off for this server.</p>
+
+                        <div style={{ marginTop: '0.25rem', paddingTop: '1rem', borderTop: '1px solid rgba(148, 163, 184, 0.16)', display: 'grid', gap: '0.75rem' }}>
+                            <strong style={{ fontSize: '0.92rem' }}>Run backup now</strong>
+                            <div className={`${styles.grid} ${styles.cols2}`} style={{ gap: '0.75rem' }}>
+                                <label className={styles.field}>
+                                    <span>Backup type</span>
+                                    <select className={styles.select} value={manualType} onChange={event => setManualType(event.target.value as BackupRunMode)}>
+                                        <option value="incremental">Incremental snapshot (default; base if none exists)</option>
+                                        <option value="base">Base snapshot (starts a fresh chain)</option>
+                                        <option value="full">Full standalone backup</option>
+                                    </select>
+                                </label>
+                                <label className={styles.field}>
+                                    <span>Backup scope</span>
+                                    <select className={styles.select} value={manualScope} onChange={event => setManualScope(event.target.value as BackupScope)}>
+                                        <option value="worlds">Worlds and dimensions only</option>
+                                        <option value="full">Entire server</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                                <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null || data.running} onClick={() => void runBackupNow()}>
+                                    <FaPlay aria-hidden="true" /> {busy === 'create' || data.running ? 'Backing up…' : 'Back up now'}
+                                </button>
+                            </div>
+                            <p className={styles.muted}>Manual backups run immediately even if automatic backups are turned off for this server. Choosing incremental falls back to a base snapshot when no compatible chain exists yet.</p>
+                        </div>
                     </div>
                 )}
             </section>
@@ -303,9 +347,21 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 )}
                             </span>
                         </div>
-                        <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
-                            <FaDownload aria-hidden="true" /> Download
-                        </a>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
+                                <FaDownload aria-hidden="true" /> Download
+                            </a>
+                            {isAdmin && item.snapshotType !== 'delta' && (
+                                <button
+                                    className={`${styles.btn} ${styles.small} ${styles.danger}`}
+                                    disabled={busy !== null}
+                                    onClick={() => deleteItem(item)}
+                                    aria-label={`Delete backup from ${new Date(item.createdAt).toLocaleString()}`}
+                                >
+                                    <FaTrash aria-hidden="true" /> Delete
+                                </button>
+                            )}
+                        </div>
                     </div>
                 ))}
             </section>
