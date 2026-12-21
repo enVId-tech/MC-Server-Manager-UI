@@ -154,12 +154,9 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     };
 
     const remove = (item: BackupItem) => {
-        const mergeNote = item.snapshotType === 'base' || item.snapshotType === 'delta'
-            ? ' If a newer snapshot depends on this one, this snapshot will be merged into it first so later snapshots remain intact.'
-            : '';
         showConfirmDialog({
             title: 'Delete backup',
-            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}?${mergeNote} This cannot be undone.`,
+            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}? This cannot be undone.`,
             confirmText: 'Delete',
             cancelText: 'Cancel',
             variant: 'danger',
@@ -255,7 +252,9 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                                     </td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
-                                        <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
+                                        {item.snapshotType !== 'base' && item.snapshotType !== 'delta' && (
+                                            <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
+                                        )}
                                     </td>
                                 </tr>
                             ))}

@@ -133,6 +133,12 @@ export async function DELETE(request: NextRequest) {
         const id = url.searchParams.get('id') ?? '';
         const backup = /^[a-f0-9]{24}$/i.test(id) ? await Backup.findOne({ _id: id, serverId: found.server.uniqueId }) : null;
         if (!backup) return NextResponse.json({ message: 'Backup not found.' }, { status: 404 });
+        if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+            return NextResponse.json(
+                { message: 'Incremental snapshots cannot be deleted manually. Only standalone full backups can be deleted.' },
+                { status: 400 },
+            );
+        }
         await deleteBackup(backup);
         return NextResponse.json({ success: true });
     } catch (error) {
