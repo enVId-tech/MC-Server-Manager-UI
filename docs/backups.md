@@ -52,7 +52,7 @@ The **Default rule** card applies to every server without a rule of its own:
 | --- | --- | --- |
 | **Back up servers automatically** | on | Turns the schedule on or off for all servers that follow the default. |
 | **Use incremental snapshots** | on | Stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip. |
-| **Schedule timing** | Every N hours | Choose fixed intervals (**Hours between backups**, 1–720) or **Specific times and dates** (multiple **Daily**, **Weekly**, **Monthly**, and one-time **Specific date** rules, in server local time). |
+| **Schedule timing** | Every N hours | Choose fixed intervals (from **5 minutes** up to **2 months / 60 days / 1440 hours**) or **Specific times and dates** (multiple **Daily**, **Weekly**, **Monthly**, and one-time **Specific date** rules, in server local time). |
 | **Automatic backups kept** | 7 | The newest this many automatic backups per server stay; older ones are deleted. |
 
 There is no global toggle to force full-server backups: every server defaults to **Worlds and dimensions only** until an administrator enables **Entire server** on that specific server.
@@ -106,7 +106,7 @@ By default (**Use incremental snapshots** is **on** in **Admin → Backups → D
 
 ## How it runs
 
-A job inside the app checks every ten minutes which servers are due: the time since the last backup is at least the interval. At most two backups are started per check, so many servers do not all read the disk at once, and a server that has never been backed up is due straight away. If a backup fails, the reason is shown to administrators in the Backups tab and it is tried again after at most an hour.
+A job inside the app checks every minute which servers are due: the time since the last backup is at least the interval (or a scheduled time/date has passed). At most two backups are started per check, so many servers do not all read the disk at once, and a server that has never been backed up is due straight away. If a backup fails, the reason is shown to administrators in the Backups tab and it is tried again after at most an hour.
 
 While a **running** server is copied, the manager asks it (through RCON) to save its world and stop writing (`save-off` and `save-all flush`), and lets it write again (`save-on`) when the zip is complete. A server without RCON is copied as it is, which can catch a chunk mid-write, so such servers are best stopped when they matter.
 
