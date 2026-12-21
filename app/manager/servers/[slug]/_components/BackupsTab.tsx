@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FaArchive, FaClock, FaDownload, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
+import { FaArchive, FaClock, FaDownload, FaPlay, FaSave } from 'react-icons/fa';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import styles from '../dashboard.module.scss';
 
@@ -62,12 +62,12 @@ function formatEvery(hours: number): string {
 }
 
 /**
- * The backups of a server. Regular users can view and download backups; administrators can also trigger backups at
- * any time (regardless of schedule), change the schedule and retention, switch between world-only and full-server
- * backups for this server, and delete backups.
+ * The backups of a server. Users can only view and download backups (never delete them). Administrators can
+ * also trigger backups at any time (regardless of schedule), change the schedule and retention, and switch
+ * between world-only and full-server backups for this server. Deleting backups is restricted to Admin → Backups.
  */
 export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
-    const { showNotification, showConfirmDialog } = useNotifications();
+    const { showNotification } = useNotifications();
     const [data, setData] = useState<BackupsResponse | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [busy, setBusy] = useState<string | null>(null);
@@ -153,31 +153,6 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         } finally {
             setBusy(null);
         }
-    };
-
-    const deleteItem = (item: BackupItem) => {
-        showConfirmDialog({
-            title: 'Delete backup',
-            message: `Delete the backup from ${new Date(item.createdAt).toLocaleString()}? This cannot be undone.`,
-            confirmText: 'Delete',
-            cancelText: 'Cancel',
-            variant: 'danger',
-            onConfirm: async () => {
-                setBusy(`delete-${item.id}`);
-                try {
-                    const response = await fetch(`/api/server/backups?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`, { method: 'DELETE' });
-                    const body = await response.json().catch(() => ({}));
-                    showNotification({
-                        type: response.ok ? 'success' : 'error',
-                        title: 'Backups',
-                        message: response.ok ? 'Backup deleted.' : body.message ?? 'Could not delete backup.',
-                    });
-                    await load();
-                } finally {
-                    setBusy(null);
-                }
-            },
-        });
     };
 
     if (error) return <div className={`${styles.notice} ${styles.error}`}>{error}</div>;
@@ -328,21 +303,9 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 )}
                             </span>
                         </div>
-                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                            <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
-                                <FaDownload aria-hidden="true" /> Download
-                            </a>
-                            {isAdmin && (
-                                <button
-                                    className={`${styles.btn} ${styles.small} ${styles.danger}`}
-                                    disabled={busy !== null}
-                                    onClick={() => deleteItem(item)}
-                                    aria-label={`Delete backup from ${new Date(item.createdAt).toLocaleString()}`}
-                                >
-                                    <FaTrash aria-hidden="true" /> Delete
-                                </button>
-                            )}
-                        </div>
+                        <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
+                            <FaDownload aria-hidden="true" /> Download
+                        </a>
                     </div>
                 ))}
             </section>

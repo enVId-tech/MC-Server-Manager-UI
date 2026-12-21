@@ -154,9 +154,12 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     };
 
     const remove = (item: BackupItem) => {
+        const mergeNote = item.snapshotType === 'base' || item.snapshotType === 'delta'
+            ? ' If a newer snapshot depends on this one, this snapshot will be merged into it first so later snapshots remain intact.'
+            : '';
         showConfirmDialog({
             title: 'Delete backup',
-            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}? This cannot be undone.`,
+            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}?${mergeNote} This cannot be undone.`,
             confirmText: 'Delete',
             cancelText: 'Cancel',
             variant: 'danger',
