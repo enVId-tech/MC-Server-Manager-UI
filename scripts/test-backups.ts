@@ -24,6 +24,7 @@ async function main() {
         computeEffectiveManifest,
         createStitchedZipStream,
         deserializeManifest,
+        extractBinaryBuffer,
         findChildSnapshot,
         mergeManifests,
         mergeSnapshotZipFiles,
@@ -199,8 +200,16 @@ async function main() {
             deleted: ['d.txt', 'a.txt'],
         };
 
-        // Gzipped serialization roundtrip
-        assert.deepEqual(deserializeManifest(serializeManifest(m1)), m1);
+        // Gzipped serialization roundtrip & BSON Binary extraction
+        const serialized = serializeManifest(m1);
+        assert.deepEqual(deserializeManifest(serialized), m1);
+        const pooled = Buffer.alloc(serialized.length + 64, 0xff);
+        serialized.copy(pooled, 0);
+        const fakeBinary = { buffer: pooled, position: serialized.length };
+        assert.deepEqual(deserializeManifest(extractBinaryBuffer(fakeBinary)!), m1);
+        const slicedView = new Uint8Array(pooled.buffer, pooled.byteOffset, serialized.length);
+        assert.deepEqual(deserializeManifest(extractBinaryBuffer(slicedView)!), m1);
+        assert.equal(extractBinaryBuffer(null), null);
 
         // Merging base + delta produces a standalone base
         const mergedBase = mergeManifests(m0, m1, true);

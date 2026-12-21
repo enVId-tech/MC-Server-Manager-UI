@@ -52,6 +52,36 @@ export function serializeManifest(manifest: SnapshotManifest): Buffer {
     return gzipSync(Buffer.from(JSON.stringify(manifest), 'utf8'));
 }
 
+/** Safely extracts a Node Buffer from a Buffer, Uint8Array, or MongoDB BSON Binary returned by Mongoose. */
+export function extractBinaryBuffer(value: unknown): Buffer | null {
+    if (!value) return null;
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) {
+        return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    }
+    if (typeof value === 'object') {
+        const bin = value as {
+            buffer?: unknown;
+            position?: number;
+            length?: () => number;
+            value?: (asRaw?: boolean) => unknown;
+        };
+        if (typeof bin.buffer === 'object' && bin.buffer !== null && (Buffer.isBuffer(bin.buffer) || bin.buffer instanceof Uint8Array)) {
+            const raw = Buffer.isBuffer(bin.buffer)
+                ? bin.buffer
+                : Buffer.from(bin.buffer.buffer, bin.buffer.byteOffset, bin.buffer.byteLength);
+            const len = typeof bin.length === 'function' ? bin.length() : typeof bin.position === 'number' ? bin.position : raw.length;
+            return raw.subarray(0, len);
+        }
+        if (typeof bin.value === 'function') {
+            const raw = bin.value(true);
+            if (Buffer.isBuffer(raw)) return raw;
+            if (raw instanceof Uint8Array) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        }
+    }
+    return null;
+}
+
 export function deserializeManifest(data: Buffer): SnapshotManifest {
     const parsed = JSON.parse(gunzipSync(data).toString('utf8')) as Partial<SnapshotManifest>;
     return {

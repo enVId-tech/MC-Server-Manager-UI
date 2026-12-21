@@ -29,6 +29,7 @@ import {
     computeEffectiveManifest,
     createStitchedZipStream,
     deserializeManifest,
+    extractBinaryBuffer,
     mergeSnapshotZipFiles,
     resolveChain,
     serializeManifest,
@@ -61,9 +62,9 @@ async function saveManifest(backupId: string, manifest: SnapshotManifest): Promi
 }
 
 async function loadManifest(backupId: string): Promise<SnapshotManifest | null> {
-    const doc = await BackupManifest.findOne({ backupId }).lean<{ data?: Buffer | { buffer?: Buffer } }>();
-    if (!doc?.data) return null;
-    const buffer = Buffer.isBuffer(doc.data) ? doc.data : Buffer.from(doc.data as unknown as Uint8Array);
+    const doc = await BackupManifest.findOne({ backupId });
+    const buffer = extractBinaryBuffer(doc?.data);
+    if (!buffer) return null;
     return deserializeManifest(buffer);
 }
 
@@ -307,8 +308,8 @@ async function findLatestSnapshotParent(
                 parent: candidate,
                 effective: computeEffectiveManifest(manifests),
             };
-        } catch {
-            // Try older snapshot if this chain is broken
+        } catch (error) {
+            console.warn(`[backups] skipping snapshot chain ending at ${candidate._id}:`, error instanceof Error ? error.message : error);
         }
     }
 
@@ -348,13 +349,22 @@ async function pauseSaving(server: IServer): Promise<() => Promise<void>> {
     }
 }
 
+export type BackupRunMode = 'incremental' | 'base' | 'full';
+
 /**
- * Makes an incremental snapshot backup of a server and records it.
- * The first snapshot of a `(serverId, scope, location)` chain is a full `base`; every subsequent snapshot is a
- * `delta` storing only files added or modified since the previous snapshot.
+ * Makes a backup of a server and records it.
+ *   - `snapshotModeOverride: 'incremental'` (default when incremental is on): creates a `delta` off the latest
+ *     compatible snapshot chain, falling back automatically to a new `base` snapshot if none exists.
+ *   - `snapshotModeOverride: 'base'`: forces a new full `base` snapshot that starts a fresh snapshot chain.
+ *   - `snapshotModeOverride: 'full'`: creates a standalone full zip outside any snapshot chain.
  * Defaults to world-and-dimension backups unless full-server scope is enabled for this server by an admin.
  */
-export async function createServerBackup(server: IServer, kind: 'auto' | 'manual', scopeOverride?: BackupScope): Promise<IBackup> {
+export async function createServerBackup(
+    server: IServer,
+    kind: 'auto' | 'manual',
+    scopeOverride?: BackupScope,
+    snapshotModeOverride?: BackupRunMode,
+): Promise<IBackup> {
     await dbConnect();
     if (running.has(server.uniqueId)) throw new Error('A backup of this server is already running.');
     running.add(server.uniqueId);
@@ -376,10 +386,11 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
         const target = buildBackupTarget(server.uniqueId, stamp(started), kind);
 
         const defaults = await getBackupDefaults();
+        const runMode: BackupRunMode = snapshotModeOverride ?? (defaults.incremental ? 'incremental' : 'full');
         const secrets = await collectSecrets(server);
 
-        if (!defaults.incremental) {
-            // Standalone whole-folder backup mode (incremental snapshots toggled off)
+        if (runMode === 'full') {
+            // Standalone whole-folder backup (not part of any snapshot chain)
             const resume = await pauseSaving(server);
             let sizeBytes: number;
             try {
@@ -405,7 +416,9 @@ export async function createServerBackup(server: IServer, kind: 'auto' | 'manual
             return record;
         }
 
-        const parentInfo = await findLatestSnapshotParent(server.uniqueId, scope, target.location);
+        const parentInfo = runMode === 'incremental'
+            ? await findLatestSnapshotParent(server.uniqueId, scope, target.location)
+            : null;
         const snapshotType = parentInfo ? 'delta' : 'base';
 
         const resume = await pauseSaving(server);
