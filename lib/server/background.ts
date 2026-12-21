@@ -43,7 +43,7 @@ export function startBackgroundJobs(): void {
     setInterval(network, 60 * 1000).unref();
     setInterval(shareSweep, 5 * 60 * 1000).unref();
     setInterval(composeSync, 5 * 60 * 1000).unref();
-    setInterval(backups, 10 * 60 * 1000).unref();
+    setInterval(backups, 60 * 1000).unref();
     setInterval(adopt, 10 * 60 * 1000).unref();
     setInterval(update, 60 * 60 * 1000).unref();
     setInterval(addons, 6 * 60 * 60 * 1000).unref();
@@ -56,5 +56,5 @@ export function startBackgroundJobs(): void {
     setTimeout(backups, 3 * 60 * 1000).unref();
     setTimeout(adopt, 45 * 1000).unref();
     setTimeout(addons, 5 * 60 * 1000).unref();
-    console.log('Background jobs started: start failure guard (every minute), unfinished proxy setups (every minute), share folder sweep (every 5 minutes), image updates (every hour), existing server detection (every 10 minutes), plugin and mod updates (every 6 hours), automatic backups (checked every 10 minutes)');
+    console.log('Background jobs started: start failure guard (every minute), unfinished proxy setups (every minute), share folder sweep (every 5 minutes), image updates (every hour), existing server detection (every 10 minutes), plugin and mod updates (every 6 hours), automatic backups (checked every minute)');
 }

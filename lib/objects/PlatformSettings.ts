@@ -75,7 +75,7 @@ const PlatformSettingsSchema = new pkg.Schema({
     folderNaming: { type: String, enum: ['uuid', 'name'], default: 'uuid' },
     blockServerSwitching: { type: Boolean, default: false },
     backupEnabled: { type: Boolean, default: true },
-    backupIntervalHours: { type: Number, default: 24, min: 1, max: 720 },
+    backupIntervalHours: { type: Number, default: 24, min: 5 / 60, max: 1440 },
     backupKeep: { type: Number, default: 7, min: 1, max: 100 },
     backupIncremental: { type: Boolean, default: true },
     backupEngine: { type: String, enum: ['binary-diff', 'chunk-dedup', 'file-zip'], default: 'file-zip' },

@@ -125,18 +125,45 @@ export default function BackupScheduleEditor({
             </label>
 
             {scheduleMode === 'interval' ? (
-                <label className={classNames.field}>
-                    <span>Hours between backups</span>
-                    <input
-                        className={classNames.input}
-                        type="number"
-                        min={1}
-                        max={720}
-                        value={intervalHours}
-                        onChange={event => onIntervalHoursChange(event.target.value)}
-                    />
-                    <span className={classNames.hint}>From 1 hour to 30 days (720).</span>
-                </label>
+                <div style={{ display: 'grid', gap: '0.45rem' }}>
+                    <label className={classNames.field}>
+                        <span>Interval between backups (hours)</span>
+                        <input
+                            className={classNames.input}
+                            type="number"
+                            min={0.0833}
+                            max={1440}
+                            step="any"
+                            value={intervalHours}
+                            onChange={event => onIntervalHoursChange(event.target.value)}
+                        />
+                        <span className={classNames.hint}>From 5 minutes (0.0833 h) up to 2 months (60 days / 1440 h).</span>
+                    </label>
+                    <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        {[
+                            { label: '5m', value: String(Math.round((5 / 60) * 10000) / 10000) },
+                            { label: '15m', value: '0.25' },
+                            { label: '30m', value: '0.5' },
+                            { label: '1h', value: '1' },
+                            { label: '6h', value: '6' },
+                            { label: '12h', value: '12' },
+                            { label: '1d', value: '24' },
+                            { label: '7d', value: '168' },
+                            { label: '30d', value: '720' },
+                            { label: '2mo', value: '1440' },
+                        ].map(preset => (
+                            <button
+                                key={preset.label}
+                                type="button"
+                                className={smallBtn}
+                                style={Number(intervalHours) === Number(preset.value) ? { background: 'rgba(59, 130, 246, 0.25)', borderColor: '#60a5fa', color: '#e2e8f0' } : undefined}
+                                onClick={() => onIntervalHoursChange(preset.value)}
+                            >
+                                {preset.label}
+                            </button>
+                        ))}
+                    </div>
+                </div>
             ) : (
                 <div style={{
                     display: 'grid',

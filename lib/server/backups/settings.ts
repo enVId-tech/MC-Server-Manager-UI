@@ -26,7 +26,8 @@ export interface BackupDefaults {
     schedules: BackupScheduleRule[];
 }
 
-export const BACKUP_LIMITS = { intervalHours: { min: 1, max: 720 }, keep: { min: 1, max: 100 } } as const;
+/** Minimum backup interval: 5 minutes (5 / 60 hours). Maximum: 2 months (60 days = 1440 hours). */
+export const BACKUP_LIMITS = { intervalHours: { min: 5 / 60, max: 1440 }, keep: { min: 1, max: 100 } } as const;
 
 const FALLBACK: BackupDefaults = {
     enabled: true,
@@ -41,6 +42,13 @@ const FALLBACK: BackupDefaults = {
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
     const number = Math.round(Number(value));
     return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+}
+
+function clampHours(value: unknown, min: number, max: number, fallback: number): number {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    const clamped = Math.min(max, Math.max(min, number));
+    return Math.round(clamped * 10000) / 10000;
 }
 
 function toBoolean(value: unknown): boolean {
@@ -102,7 +110,7 @@ export async function setBackupDefaults(
     await dbConnect();
     const set: Record<string, unknown> = {};
     if (update.enabled !== undefined) set.backupEnabled = toBoolean(update.enabled);
-    if (update.intervalHours !== undefined) set.backupIntervalHours = clamp(update.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, FALLBACK.intervalHours);
+    if (update.intervalHours !== undefined) set.backupIntervalHours = clampHours(update.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, FALLBACK.intervalHours);
     if (update.keep !== undefined) set.backupKeep = clamp(update.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, FALLBACK.keep);
     if (update.incremental !== undefined) set.backupIncremental = toBoolean(update.incremental);
     if (update.engine !== undefined) {
@@ -159,7 +167,7 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
         const scheduleMode: BackupScheduleMode = policy.scheduleMode === 'schedules' ? 'schedules' : 'interval';
         return {
             enabled: true,
-            intervalHours: clamp(policy.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, defaults.intervalHours),
+            intervalHours: clampHours(policy.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, defaults.intervalHours),
             keep: clamp(policy.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, defaults.keep),
             incremental,
             engine,
@@ -215,7 +223,7 @@ export function cleanPolicy(
 
     return {
         mode: 'custom',
-        intervalHours: clamp(input.intervalHours ?? existing?.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, 24),
+        intervalHours: clampHours(input.intervalHours ?? existing?.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, 24),
         keep: clamp(input.keep ?? existing?.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, 7),
         scope,
         ...(engine !== 'default' ? { engine } : {}),

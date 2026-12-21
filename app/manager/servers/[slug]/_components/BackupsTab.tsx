@@ -96,8 +96,12 @@ function formatSize(bytes: number): string {
 }
 
 function formatEvery(hours: number): string {
+    if (hours < 1) {
+        const minutes = Math.max(1, Math.round(hours * 60));
+        return minutes === 1 ? 'every minute' : `every ${minutes} minutes`;
+    }
     if (hours % 24 === 0) return hours === 24 ? 'every day' : `every ${hours / 24} days`;
-    return hours === 1 ? 'every hour' : `every ${hours} hours`;
+    return hours === 1 ? 'every hour' : `every ${Number(hours.toFixed(2))} hours`;
 }
 
 function canAdminDeleteBackup(item: BackupItem): boolean {

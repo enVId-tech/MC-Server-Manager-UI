@@ -108,7 +108,9 @@ async function main() {
         effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full', engine: 'binary-diff' } }, { ...defaults, incremental: false }),
         { enabled: true, intervalHours: 6, keep: 3, incremental: false, engine: 'binary-diff', scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'full' },
     );
-    assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 720);
+    assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 1440);
+    assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 0.01, keep: 0 } }, defaults).intervalHours, 0.0833);
+    assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 0.5, keep: 3 } }, defaults).intervalHours, 0.5);
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).keep, 1);
     assert.equal(cleanPolicy({ mode: 'nope' }), null);
     assert.equal(cleanPolicy({ scope: 'invalid' }), null);
