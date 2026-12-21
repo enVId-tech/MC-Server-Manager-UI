@@ -3,16 +3,41 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
+import BackupScheduleEditor from '@/app/_components/BackupScheduleEditor/BackupScheduleEditor';
+import { summarizeSchedules, type BackupScheduleMode, type BackupScheduleRule } from '@/lib/server/backups/schedule';
 import styles from '../admin.module.scss';
 import { adminSend, useAdminData } from './shared';
 
 type BackupScope = 'worlds' | 'full';
 type BackupRunMode = 'incremental' | 'base' | 'full';
-interface Policy { enabled: boolean; intervalHours: number; keep: number; incremental: boolean; source: 'default' | 'custom' | 'off'; scope: BackupScope }
-interface RawPolicy { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: BackupScope }
+interface Policy {
+    enabled: boolean;
+    intervalHours: number;
+    keep: number;
+    incremental: boolean;
+    scheduleMode: BackupScheduleMode;
+    schedules: BackupScheduleRule[];
+    source: 'default' | 'custom' | 'off';
+    scope: BackupScope;
+}
+interface RawPolicy {
+    mode: 'default' | 'custom' | 'off';
+    intervalHours?: number;
+    keep?: number;
+    scope?: BackupScope;
+    scheduleMode?: BackupScheduleMode;
+    schedules?: BackupScheduleRule[];
+}
 
 interface BackupsData {
-    defaults: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean };
+    defaults: {
+        enabled: boolean;
+        intervalHours: number;
+        keep: number;
+        incremental: boolean;
+        scheduleMode: BackupScheduleMode;
+        schedules: BackupScheduleRule[];
+    };
     storage?: { customPath: boolean; preserveStructure: boolean; path: string };
     servers: Array<{
         uniqueId: string; serverName: string; owner: string; policy: Policy; rawPolicy: RawPolicy;
@@ -56,7 +81,13 @@ function every(hours: number): string {
 }
 
 function ruleText(policy: Policy): string {
-    return policy.enabled ? `${every(policy.intervalHours)}, keep ${policy.keep}` : 'Off';
+    if (!policy.enabled) return 'Off';
+    const timing = policy.scheduleMode === 'schedules' ? summarizeSchedules(policy.schedules) : every(policy.intervalHours);
+    return `${timing}, keep ${policy.keep}`;
+}
+
+function canAdminDeleteBackup(item: BackupItem): boolean {
+    return !(item.snapshotType === 'delta' && item.kind === 'auto');
 }
 
 /** The default rule for every server */
@@ -65,6 +96,8 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
     const [enabled, setEnabled] = useState(data.enabled);
     const [incremental, setIncremental] = useState(data.incremental);
     const [hours, setHours] = useState(String(data.intervalHours));
+    const [scheduleMode, setScheduleMode] = useState<BackupScheduleMode>(data.scheduleMode ?? 'interval');
+    const [schedules, setSchedules] = useState<BackupScheduleRule[]>(data.schedules ?? []);
     const [keep, setKeep] = useState(String(data.keep));
     const [saving, setSaving] = useState(false);
 
@@ -73,10 +106,11 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
         const response = await fetch('/api/admin/backups', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled, incremental, intervalHours: Number(hours), keep: Number(keep) }),
+            body: JSON.stringify({ enabled, incremental, intervalHours: Number(hours), keep: Number(keep), scheduleMode, schedules }),
         });
+        const body = await response.json().catch(() => ({}));
         setSaving(false);
-        showNotification({ type: response.ok ? 'success' : 'error', title: 'Backups', message: response.ok ? 'The default rule is saved.' : 'The default rule could not be saved.' });
+        showNotification({ type: response.ok ? 'success' : 'error', title: 'Backups', message: response.ok ? 'The default rule is saved.' : body.message ?? 'The default rule could not be saved.' });
         if (response.ok) onSaved();
     };
 
@@ -98,14 +132,28 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
                     <span><input type="checkbox" checked={incremental} onChange={event => setIncremental(event.target.checked)} /> Use incremental snapshots</span>
                     <span className={styles.hint}>Enabled by default: stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip.</span>
                 </label>
-                <label className={styles.field}>Hours between backups
-                    <input className={styles.input} type="number" min={1} max={720} value={hours} onChange={event => setHours(event.target.value)} />
-                    <span className={styles.hint}>From 1 hour to 30 days (720).</span>
-                </label>
                 <label className={styles.field}>Automatic backups kept
                     <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
                     <span className={styles.hint}>The newest this many per server stay, older ones are deleted. Backups made by hand are never deleted automatically.</span>
                 </label>
+            </div>
+            <div style={{ marginTop: '0.9rem' }}>
+                <BackupScheduleEditor
+                    scheduleMode={scheduleMode}
+                    intervalHours={hours}
+                    schedules={schedules}
+                    onScheduleModeChange={setScheduleMode}
+                    onIntervalHoursChange={setHours}
+                    onSchedulesChange={setSchedules}
+                    classNames={{
+                        field: styles.field,
+                        input: styles.input,
+                        btn: styles.btn,
+                        small: styles.small,
+                        danger: styles.danger,
+                        hint: styles.hint,
+                    }}
+                />
             </div>
         </section>
     );
@@ -116,6 +164,8 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const { showNotification, showConfirmDialog } = useNotifications();
     const [mode, setMode] = useState<RawPolicy['mode']>(server.rawPolicy.mode);
     const [hours, setHours] = useState(String(server.rawPolicy.intervalHours ?? defaults.intervalHours));
+    const [scheduleMode, setScheduleMode] = useState<BackupScheduleMode>(server.rawPolicy.scheduleMode ?? defaults.scheduleMode ?? 'interval');
+    const [schedules, setSchedules] = useState<BackupScheduleRule[]>(server.rawPolicy.schedules ?? defaults.schedules ?? []);
     const [keep, setKeep] = useState(String(server.rawPolicy.keep ?? defaults.keep));
     const [scope, setScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
     const [manualScope, setManualScope] = useState<BackupScope>(server.rawPolicy.scope === 'full' ? 'full' : 'worlds');
@@ -137,7 +187,16 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const url = '/api/server/backups';
     const saveRule = async () => {
         setBusy('rule');
-        const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'policy', mode, intervalHours: Number(hours), keep: Number(keep), scope });
+        const { ok, body } = await adminSend(url, 'POST', {
+            uniqueId: server.uniqueId,
+            action: 'policy',
+            mode,
+            intervalHours: Number(hours),
+            keep: Number(keep),
+            scope,
+            scheduleMode,
+            schedules,
+        });
         setBusy(null);
         showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? `The rule of ${server.serverName} is saved.` : body.message ?? 'The rule could not be saved.' });
         if (ok) setManualScope(scope);
@@ -157,12 +216,19 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     };
 
     const remove = (item: BackupItem) => {
-        const baseNote = item.snapshotType === 'base'
+        const note = item.snapshotType === 'base'
             ? ' If a newer incremental snapshot depends on this base, it will be merged into that snapshot first so later snapshots remain intact.'
-            : '';
+            : item.snapshotType === 'delta'
+                ? ' Its changed data will be merged into the previous snapshot (and any newer snapshot will be re-linked to it) before this entry is removed.'
+                : '';
+        const title = item.snapshotType === 'base'
+            ? 'Delete base snapshot'
+            : item.snapshotType === 'delta'
+                ? 'Delete manual increment'
+                : 'Delete backup';
         showConfirmDialog({
-            title: item.snapshotType === 'base' ? 'Delete base snapshot' : 'Delete backup',
-            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}?${baseNote} This cannot be undone.`,
+            title,
+            message: `Delete the backup of ${server.serverName} from ${new Date(item.createdAt).toLocaleString()}?${note} This cannot be undone.`,
             confirmText: 'Delete',
             cancelText: 'Cancel',
             variant: 'danger',
@@ -202,16 +268,31 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                     </span>
                 </label>
                 {mode === 'custom' && (
-                    <>
-                        <label className={styles.field}>Hours between backups
-                            <input className={styles.input} type="number" min={1} max={720} value={hours} onChange={event => setHours(event.target.value)} />
-                        </label>
-                        <label className={styles.field}>Automatic backups kept
-                            <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
-                        </label>
-                    </>
+                    <label className={styles.field}>Automatic backups kept
+                        <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
+                    </label>
                 )}
             </div>
+            {mode === 'custom' && (
+                <div style={{ marginTop: '0.85rem' }}>
+                    <BackupScheduleEditor
+                        scheduleMode={scheduleMode}
+                        intervalHours={hours}
+                        schedules={schedules}
+                        onScheduleModeChange={setScheduleMode}
+                        onIntervalHoursChange={setHours}
+                        onSchedulesChange={setSchedules}
+                        classNames={{
+                            field: styles.field,
+                            input: styles.input,
+                            btn: styles.btn,
+                            small: styles.small,
+                            danger: styles.danger,
+                            hint: styles.hint,
+                        }}
+                    />
+                </div>
+            )}
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center', margin: '0.75rem 0' }}>
                 <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null} onClick={() => void saveRule()}>{busy === 'rule' ? 'Saving…' : 'Save rule'}</button>
             </div>
@@ -269,7 +350,7 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                                     </td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
-                                        {item.snapshotType !== 'delta' && (
+                                        {canAdminDeleteBackup(item) && (
                                             <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
                                         )}
                                     </td>

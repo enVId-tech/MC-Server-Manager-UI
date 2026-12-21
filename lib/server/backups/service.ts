@@ -38,6 +38,7 @@ import {
     type SnapshotLayer,
     type SnapshotManifest,
 } from './snapshots';
+import { getLatestScheduledOccurrence } from './schedule';
 import { effectivePolicy, getBackupDefaults } from './settings';
 
 /** Most that is held in memory when the storage is WebDAV, which cannot be written as a stream */
@@ -493,6 +494,32 @@ export function isBackupRunning(serverId: string): boolean {
     return running.has(serverId);
 }
 
+/** Helper that writes a merged zip buffer/file over an existing backup document's path safely. */
+async function overwriteBackupZip(targetBackup: IBackup, sourceZipPath: string): Promise<number> {
+    if (targetBackup.location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) {
+            throw new Error('BACKUP_PATH is not configured.');
+        }
+        const targetAbs = resolveLocalBackupPath(targetBackup, { backupRoot });
+        if (!targetAbs) throw new Error('Target backup path is invalid.');
+        return writeLocalZip(backupRoot, targetAbs, fs.createReadStream(sourceZipPath));
+    }
+
+    const localRoot = getLocalStorageRoot();
+    const targetAbs = resolveLocalBackupPath(targetBackup, { localStorageRoot: localRoot });
+    if (localRoot && targetAbs) {
+        return writeLocalZip(localRoot, targetAbs, fs.createReadStream(sourceZipPath));
+    }
+
+    const buffer = await fsp.readFile(sourceZipPath);
+    if (buffer.length > MAX_WEBDAV_BYTES) {
+        throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
+    }
+    await serverStorage.uploadFile(targetBackup.path, buffer, true);
+    return buffer.length;
+}
+
 /**
  * Folds `parent` into `child` so `child` inherits `parent`'s role and files with `child`'s changes overlaid
  * and deletions applied. Guarantees zero data loss when removing a base or middle snapshot.
@@ -531,30 +558,7 @@ async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<vo
             tempOut,
         );
 
-        let mergedSizeBytes: number;
-        if (child.location === 'custom') {
-            const backupRoot = getBackupRoot();
-            if (!backupRoot) {
-                throw new Error('BACKUP_PATH is not configured.');
-            }
-            const childAbs = resolveLocalBackupPath(child, { backupRoot });
-            if (!childAbs) throw new Error('Child backup path is invalid.');
-            mergedSizeBytes = await writeLocalZip(backupRoot, childAbs, fs.createReadStream(tempOut));
-        } else {
-            const localRoot = getLocalStorageRoot();
-            const childAbs = resolveLocalBackupPath(child, { localStorageRoot: localRoot });
-            if (localRoot && childAbs) {
-                mergedSizeBytes = await writeLocalZip(localRoot, childAbs, fs.createReadStream(tempOut));
-            } else {
-                const buffer = await fsp.readFile(tempOut);
-                if (buffer.length > MAX_WEBDAV_BYTES) {
-                    throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
-                }
-                await serverStorage.uploadFile(child.path, buffer, true);
-                mergedSizeBytes = buffer.length;
-            }
-        }
-
+        const mergedSizeBytes = await overwriteBackupZip(child, tempOut);
         await saveManifest(String(child._id), mergedManifest);
         const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
         const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
@@ -579,13 +583,90 @@ async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<vo
 }
 
 /**
- * Deletes one backup safely.
- * If another snapshot depends on it (`parentId === backup._id`), the deleted snapshot is first folded into its
- * child (so the child becomes the new base or inherits the delta) before the old file and record are removed.
+ * Folds a delta `child` into its previous snapshot (`parent`), mixing the child's changed/deleted files into
+ * the parent and re-pointing any later child snapshots to `parent`. Used when manually deleting a manual delta.
  */
-export async function deleteBackup(backup: IBackup): Promise<void> {
+async function mergeChildIntoParent(parent: IBackup, child: IBackup): Promise<void> {
+    const parentManifest = await loadManifest(String(parent._id));
+    const childManifest = await loadManifest(String(child._id));
+    if (!parentManifest || !childManifest) {
+        throw new Error('Cannot delete snapshot because a required snapshot manifest is missing.');
+    }
+
+    const parentMat = await materializeZipPath(parent);
+    const childMat = await materializeZipPath(child);
+    const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-fold-'));
+    const tempOut = path.join(tempDir, 'merged.zip');
+
+    try {
+        const { manifest: mergedManifest } = await mergeSnapshotZipFiles(
+            {
+                layer: {
+                    zipPath: parentMat.zipPath,
+                    deleted: parentManifest.deleted,
+                    entryCount: Object.keys(parentManifest.entries).length,
+                },
+                manifest: parentManifest,
+                isBase: parent.snapshotType === 'base',
+            },
+            {
+                layer: {
+                    zipPath: childMat.zipPath,
+                    deleted: childManifest.deleted,
+                    entryCount: Object.keys(childManifest.entries).length,
+                },
+                manifest: childManifest,
+            },
+            tempOut,
+        );
+
+        const mergedSizeBytes = await overwriteBackupZip(parent, tempOut);
+        await saveManifest(String(parent._id), mergedManifest);
+        await Backup.updateOne(
+            { _id: parent._id },
+            {
+                $set: {
+                    sizeBytes: mergedSizeBytes,
+                    ...(child.totalSizeBytes !== undefined ? { totalSizeBytes: child.totalSizeBytes } : {}),
+                    ...(child.fileCount !== undefined ? { fileCount: child.fileCount } : {}),
+                    changedFiles: Object.keys(mergedManifest.entries).length,
+                    deletedFiles: mergedManifest.deleted.length,
+                },
+            },
+        );
+        await Backup.updateMany(
+            { serverId: child.serverId, parentId: String(child._id) },
+            { $set: { parentId: String(parent._id) } },
+        );
+    } finally {
+        if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
+        if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
+        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+}
+
+/**
+ * Deletes one backup safely.
+ *   - When `options.foldIntoParent` is true and the backup is a delta with an existing parent, folds its
+ *     increment data into the previous snapshot and re-parents any newer child snapshot to that parent.
+ *   - Otherwise, if another snapshot depends on it (`parentId === backup._id`), folds `backup` forward into
+ *     its child first before removing `backup`'s file, manifest, and DB record.
+ */
+export async function deleteBackup(backup: IBackup, options?: { foldIntoParent?: boolean }): Promise<void> {
     await dbConnect();
     const id = String(backup._id);
+
+    if (options?.foldIntoParent && backup.snapshotType === 'delta' && backup.parentId) {
+        const parent = await Backup.findOne({ _id: backup.parentId, serverId: backup.serverId });
+        if (parent && (parent.snapshotType === 'base' || parent.snapshotType === 'delta')) {
+            await mergeChildIntoParent(parent, backup);
+            await deleteBackupFile(backup);
+            await deleteManifest(id);
+            await Backup.deleteOne({ _id: backup._id });
+            return;
+        }
+    }
+
     if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
         const children = await Backup.find({ serverId: backup.serverId, parentId: id }).sort({ createdAt: 1 });
         for (const child of children) {
@@ -651,10 +732,28 @@ export async function findDueServers(now = Date.now()): Promise<IServer[]> {
     return servers
         .map(server => {
             const policy = effectivePolicy(server, defaults);
+            if (!policy.enabled) return { server, due: false, overdue: 0 };
+
             const failed = Boolean(server.lastBackupError);
+            const lastSuccess = server.lastBackupAt?.getTime() ?? 0;
             const reference = (failed ? server.lastBackupAttemptAt : server.lastBackupAt)?.getTime() ?? 0;
+
+            if (policy.scheduleMode === 'schedules' && policy.schedules.length > 0) {
+                const latest = getLatestScheduledOccurrence(policy.schedules, new Date(now));
+                if (!latest) return { server, due: false, overdue: 0 };
+                const latestMs = latest.getTime();
+                const due = failed
+                    ? latestMs > lastSuccess && now - reference >= RETRY_HOURS * 3_600_000
+                    : latestMs > lastSuccess;
+                return { server, due, overdue: due ? now - latestMs : 0 };
+            }
+
+            if (policy.scheduleMode === 'schedules') {
+                return { server, due: false, overdue: 0 };
+            }
+
             const wait = (failed ? Math.min(policy.intervalHours, RETRY_HOURS) : policy.intervalHours) * 3_600_000;
-            return { server, policy, due: policy.enabled && now - reference >= wait, overdue: now - reference };
+            return { server, due: now - reference >= wait, overdue: now - reference };
         })
         .filter(item => item.due)
         .sort((a, b) => b.overdue - a.overdue)

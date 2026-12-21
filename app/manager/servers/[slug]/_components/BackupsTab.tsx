@@ -3,6 +3,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { FaArchive, FaClock, FaDownload, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
+import BackupScheduleEditor from '@/app/_components/BackupScheduleEditor/BackupScheduleEditor';
+import { summarizeSchedules, type BackupScheduleMode, type BackupScheduleRule } from '@/lib/server/backups/schedule';
 import styles from '../dashboard.module.scss';
 
 type BackupScope = 'worlds' | 'full';
@@ -34,14 +36,32 @@ interface RawPolicy {
     intervalHours?: number;
     keep?: number;
     scope?: BackupScope;
+    scheduleMode?: BackupScheduleMode;
+    schedules?: BackupScheduleRule[];
 }
 
 interface BackupsResponse {
     isAdmin?: boolean;
     running: boolean;
-    policy: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean; source: 'default' | 'custom' | 'off'; scope: BackupScope };
+    policy: {
+        enabled: boolean;
+        intervalHours: number;
+        keep: number;
+        incremental: boolean;
+        scheduleMode: BackupScheduleMode;
+        schedules: BackupScheduleRule[];
+        source: 'default' | 'custom' | 'off';
+        scope: BackupScope;
+    };
     rawPolicy?: RawPolicy;
-    defaults?: { enabled: boolean; intervalHours: number; keep: number; incremental: boolean };
+    defaults?: {
+        enabled: boolean;
+        intervalHours: number;
+        keep: number;
+        incremental: boolean;
+        scheduleMode: BackupScheduleMode;
+        schedules: BackupScheduleRule[];
+    };
     nextBackupAt: string | null;
     lastBackupAt: string | null;
     lastBackupError?: string | null;
@@ -62,10 +82,15 @@ function formatEvery(hours: number): string {
     return hours === 1 ? 'every hour' : `every ${hours} hours`;
 }
 
+function canAdminDeleteBackup(item: BackupItem): boolean {
+    return !(item.snapshotType === 'delta' && item.kind === 'auto');
+}
+
 /**
  * The backups of a server. Regular users can only view and download backups (never delete them). Administrators can
  * also trigger backups at any time (choosing incremental, base snapshot, or standalone full backup), change the
- * schedule/retention/scope for this server, and delete base snapshots or standalone full backups.
+ * schedule/retention/scope for this server, and delete base snapshots, manual increments (folded into the previous
+ * snapshot), or standalone full backups.
  */
 export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const { showNotification, showConfirmDialog } = useNotifications();
@@ -74,6 +99,8 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const [busy, setBusy] = useState<string | null>(null);
     const [mode, setMode] = useState<RawPolicy['mode']>('default');
     const [hours, setHours] = useState('24');
+    const [scheduleMode, setScheduleMode] = useState<BackupScheduleMode>('interval');
+    const [schedules, setSchedules] = useState<BackupScheduleRule[]>([]);
     const [keep, setKeep] = useState('7');
     const [scope, setScope] = useState<BackupScope>('worlds');
     const [manualScope, setManualScope] = useState<BackupScope>('worlds');
@@ -93,6 +120,8 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 setMode(raw.mode ?? 'default');
                 setHours(String(raw.intervalHours ?? body.defaults?.intervalHours ?? 24));
                 setKeep(String(raw.keep ?? body.defaults?.keep ?? 7));
+                setScheduleMode(raw.scheduleMode ?? body.defaults?.scheduleMode ?? 'interval');
+                setSchedules(raw.schedules ?? body.defaults?.schedules ?? []);
                 setScope(initialScope);
                 setManualScope(initialScope);
                 setInitializedFor(uniqueId);
@@ -115,7 +144,16 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
             const response = await fetch('/api/server/backups', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ uniqueId, action: 'policy', mode, intervalHours: Number(hours), keep: Number(keep), scope }),
+                body: JSON.stringify({
+                    uniqueId,
+                    action: 'policy',
+                    mode,
+                    intervalHours: Number(hours),
+                    keep: Number(keep),
+                    scope,
+                    scheduleMode,
+                    schedules,
+                }),
             });
             const body = await response.json().catch(() => ({}));
             showNotification({
@@ -159,12 +197,19 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     };
 
     const deleteItem = (item: BackupItem) => {
-        const baseNote = item.snapshotType === 'base'
+        const note = item.snapshotType === 'base'
             ? ' If a newer incremental snapshot depends on this base, it will be merged into that snapshot first so later snapshots remain intact.'
-            : '';
+            : item.snapshotType === 'delta'
+                ? ' Its changed data will be merged into the previous snapshot (and any newer snapshot will be re-linked to it) before this entry is removed.'
+                : '';
+        const title = item.snapshotType === 'base'
+            ? 'Delete base snapshot'
+            : item.snapshotType === 'delta'
+                ? 'Delete manual increment'
+                : 'Delete backup';
         showConfirmDialog({
-            title: item.snapshotType === 'base' ? 'Delete base snapshot' : 'Delete backup',
-            message: `Delete the backup from ${new Date(item.createdAt).toLocaleString()}?${baseNote} This cannot be undone.`,
+            title,
+            message: `Delete the backup from ${new Date(item.createdAt).toLocaleString()}?${note} This cannot be undone.`,
             confirmText: 'Delete',
             cancelText: 'Cancel',
             variant: 'danger',
@@ -205,7 +250,13 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 <div className={styles.kvList} style={{ marginBottom: '0.9rem' }}>
                     <div className={styles.kvRow}>
                         <span className={styles.kvKey}>Schedule</span>
-                        <span className={styles.kvValue}>{policy.enabled ? formatEvery(policy.intervalHours) : 'Off'}</span>
+                        <span className={styles.kvValue}>
+                            {!policy.enabled
+                                ? 'Off'
+                                : policy.scheduleMode === 'schedules'
+                                    ? summarizeSchedules(policy.schedules)
+                                    : formatEvery(policy.intervalHours)}
+                        </span>
                     </div>
                     <div className={styles.kvRow}>
                         <span className={styles.kvKey}>What is backed up</span>
@@ -263,16 +314,29 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         </label>
 
                         {mode === 'custom' && (
-                            <div className={`${styles.grid} ${styles.cols2}`} style={{ gap: '0.75rem' }}>
-                                <label className={styles.field}>
-                                    <span>Hours between backups</span>
-                                    <input className={styles.input} type="number" min={1} max={720} value={hours} onChange={event => setHours(event.target.value)} />
-                                </label>
+                            <>
+                                <BackupScheduleEditor
+                                    scheduleMode={scheduleMode}
+                                    intervalHours={hours}
+                                    schedules={schedules}
+                                    onScheduleModeChange={setScheduleMode}
+                                    onIntervalHoursChange={setHours}
+                                    onSchedulesChange={setSchedules}
+                                    classNames={{
+                                        field: styles.field,
+                                        input: styles.input,
+                                        select: styles.select,
+                                        btn: styles.btn,
+                                        small: styles.small,
+                                        danger: styles.danger,
+                                        hint: styles.muted,
+                                    }}
+                                />
                                 <label className={styles.field}>
                                     <span>Automatic backups kept</span>
                                     <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />
                                 </label>
-                            </div>
+                            </>
                         )}
 
                         <label className={styles.field}>
@@ -351,7 +415,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
                                 <FaDownload aria-hidden="true" /> Download
                             </a>
-                            {isAdmin && item.snapshotType !== 'delta' && (
+                            {isAdmin && canAdminDeleteBackup(item) && (
                                 <button
                                     className={`${styles.btn} ${styles.small} ${styles.danger}`}
                                     disabled={busy !== null}

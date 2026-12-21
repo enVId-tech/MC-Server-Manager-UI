@@ -4,6 +4,7 @@ import Backup from '@/lib/objects/Backup';
 import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
+import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeScope } from '@/lib/server/backups/settings';
 import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
@@ -35,16 +36,31 @@ export async function GET(request: NextRequest) {
         const [defaults, backups] = await Promise.all([getBackupDefaults(), Backup.find({ serverId: server.uniqueId }).sort({ createdAt: -1 })]);
         const policy = effectivePolicy(server, defaults);
         const last = server.lastBackupAt ? new Date(server.lastBackupAt).getTime() : null;
+        const nextBackupAt = !policy.enabled
+            ? null
+            : policy.scheduleMode === 'schedules'
+                ? getNextScheduledOccurrence(policy.schedules, new Date())?.toISOString() ?? null
+                : new Date((last ?? Date.now()) + policy.intervalHours * 3_600_000).toISOString();
         return NextResponse.json({
             success: true,
             isAdmin: user.isAdmin,
             running: isBackupRunning(server.uniqueId),
             policy,
-            nextBackupAt: policy.enabled ? new Date((last ?? Date.now()) + policy.intervalHours * 3_600_000).toISOString() : null,
+            nextBackupAt,
             lastBackupAt: server.lastBackupAt ?? null,
             // Why a backup failed can mention paths and hosts, so only administrators read it
             lastBackupError: user.isAdmin ? server.lastBackupError ?? null : null,
-            ...(user.isAdmin ? { rawPolicy: { mode: server.backupPolicy?.mode ?? 'default', intervalHours: server.backupPolicy?.intervalHours, keep: server.backupPolicy?.keep, scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds' }, defaults } : {}),
+            ...(user.isAdmin ? {
+                rawPolicy: {
+                    mode: server.backupPolicy?.mode ?? 'default',
+                    intervalHours: server.backupPolicy?.intervalHours,
+                    keep: server.backupPolicy?.keep,
+                    scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds',
+                    scheduleMode: server.backupPolicy?.scheduleMode === 'schedules' ? 'schedules' : 'interval',
+                    schedules: server.backupPolicy?.schedules ?? [],
+                },
+                defaults,
+            } : {}),
             backups: backups.map(item => ({
                 id: String(item._id),
                 kind: item.kind,
@@ -86,7 +102,7 @@ export async function POST(request: NextRequest) {
 
         if (body.action === 'policy') {
             const policy = cleanPolicy(body, server.backupPolicy);
-            if (!policy) return NextResponse.json({ message: 'Invalid backup policy. Mode must be default, custom or off, and scope must be worlds or full.' }, { status: 400 });
+            if (!policy) return NextResponse.json({ message: 'Invalid backup policy. Mode must be default, custom or off, scope must be worlds or full, and any schedules must be valid.' }, { status: 400 });
             await Server.updateOne({ _id: server._id }, { $set: { backupPolicy: policy } });
             const defaults = await getBackupDefaults();
             const applied = effectivePolicy({ backupPolicy: policy }, defaults);
@@ -143,13 +159,13 @@ export async function DELETE(request: NextRequest) {
         const id = url.searchParams.get('id') ?? '';
         const backup = /^[a-f0-9]{24}$/i.test(id) ? await Backup.findOne({ _id: id, serverId: found.server.uniqueId }) : null;
         if (!backup) return NextResponse.json({ message: 'Backup not found.' }, { status: 404 });
-        if (backup.snapshotType === 'delta') {
+        if (backup.snapshotType === 'delta' && backup.kind === 'auto') {
             return NextResponse.json(
-                { message: 'Incremental (delta) snapshots cannot be deleted manually. Only base snapshots and standalone full backups can be deleted.' },
+                { message: 'Automatic incremental snapshots cannot be deleted manually. Only base snapshots, manual increments, and standalone full backups can be deleted.' },
                 { status: 400 },
             );
         }
-        await deleteBackup(backup);
+        await deleteBackup(backup, { foldIntoParent: backup.snapshotType === 'delta' && backup.kind === 'manual' });
         return NextResponse.json({ success: true });
     } catch (error) {
         console.error('Backup delete error:', error);

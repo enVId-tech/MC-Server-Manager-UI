@@ -11,11 +11,24 @@ export interface IServer extends pkg.Document {
     /** Set while a start or stop is under way, so the dashboard can say starting or stopping instead of offline */
     transition?: { action: 'starting' | 'stopping'; at: Date };
     /**
-     * Automatic backups of this server. 'default' follows the platform setting, 'custom' uses its own interval and
-     * number of copies, 'off' turns them off. `scope` defaults to 'worlds' (worlds and dimensions only); admins can
-     * enable 'full' per server. Only administrators change it
+     * Automatic backups of this server. 'default' follows the platform setting, 'custom' uses its own interval or
+     * specific dates/times and number of copies, 'off' turns them off. `scope` defaults to 'worlds' (worlds and
+     * dimensions only); admins can enable 'full' per server. Only administrators change it
      */
-    backupPolicy?: { mode: 'default' | 'custom' | 'off'; intervalHours?: number; keep?: number; scope?: 'worlds' | 'full' };
+    backupPolicy?: {
+        mode: 'default' | 'custom' | 'off';
+        intervalHours?: number;
+        keep?: number;
+        scope?: 'worlds' | 'full';
+        scheduleMode?: 'interval' | 'schedules';
+        schedules?: Array<{
+            time: string;
+            repeat: 'daily' | 'weekly' | 'monthly' | 'date';
+            daysOfWeek?: number[];
+            daysOfMonth?: number[];
+            date?: string;
+        }>;
+    };
     /** When the last backup, automatic or by hand, finished */
     lastBackupAt?: Date;
     /** Why the last automatic backup failed. Cleared by the next one that works */

@@ -18,6 +18,12 @@ async function main() {
     process.env.STORAGE_BACKEND = 'local';
     process.env.LOCAL_STORAGE_PATH = root;
     const { createBackupStream, createSnapshotStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
+    const {
+        cleanSchedules,
+        formatScheduleRule,
+        getLatestScheduledOccurrence,
+        getNextScheduledOccurrence,
+    } = await import('../lib/server/backups/schedule');
     const { effectivePolicy, cleanPolicy } = await import('../lib/server/backups/settings');
     const {
         SMALL_FILE_HASH_BYTES,
@@ -86,12 +92,18 @@ async function main() {
     assert.equal(redactKnownSecrets(Buffer.from('a short'), ['short']).toString(), 'a short', 'short values are not treated as secrets');
     assert.equal(redactKnownSecrets(Buffer.from(`x ${SECRET} y`), [SECRET]).toString(), 'x  y');
 
-    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true };
+    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true, scheduleMode: 'interval' as const, schedules: [] };
     assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'full' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults), { enabled: true, intervalHours: 6, keep: 3, incremental: true, source: 'custom', scope: 'worlds' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, { ...defaults, incremental: false }), { enabled: true, intervalHours: 6, keep: 3, incremental: false, source: 'custom', scope: 'full' });
+    assert.deepEqual(
+        effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults),
+        { enabled: true, intervalHours: 6, keep: 3, incremental: true, scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'worlds' },
+    );
+    assert.deepEqual(
+        effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full' } }, { ...defaults, incremental: false }),
+        { enabled: true, intervalHours: 6, keep: 3, incremental: false, scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'full' },
+    );
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).intervalHours, 720);
     assert.equal(effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 99999, keep: 0 } }, defaults).keep, 1);
     assert.equal(cleanPolicy({ mode: 'nope' }), null);
@@ -100,13 +112,44 @@ async function main() {
     // Updating scope alone preserves existing schedule; updating mode alone preserves existing scope
     assert.deepEqual(
         cleanPolicy({ scope: 'full' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'worlds' }),
-        { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full' },
+        { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full', scheduleMode: 'interval', schedules: [] },
     );
     assert.deepEqual(
         cleanPolicy({ mode: 'off' }, { mode: 'custom', intervalHours: 12, keep: 5, scope: 'full' }),
         { mode: 'off', scope: 'full' },
     );
-    console.log('  ✓ backup rules and per-server scope');
+
+    // Flexible schedule rules (daily, weekly, monthly, specific date)
+    const rules = cleanSchedules([
+        { repeat: 'daily', time: '03:00' },
+        { repeat: 'weekly', time: '18:30', daysOfWeek: [5, 1] },
+        { repeat: 'monthly', time: '04:00', daysOfMonth: [15, 1] },
+        { repeat: 'date', time: '12:00', date: '2026-12-25' },
+    ]);
+    assert.ok(rules && rules.length === 4);
+    assert.deepEqual(rules[1].daysOfWeek, [1, 5]);
+    assert.deepEqual(rules[2].daysOfMonth, [1, 15]);
+    assert.equal(formatScheduleRule(rules[0]), 'Daily at 03:00');
+    assert.equal(formatScheduleRule(rules[1]), 'Mon, Fri at 18:30');
+    assert.equal(cleanSchedules([{ repeat: 'daily', time: '25:00' }]), null);
+    assert.equal(cleanSchedules([{ repeat: 'date', time: '12:00', date: '2026-02-30' }]), null);
+    assert.equal(cleanSchedules([{ repeat: 'weekly', time: '09:00', daysOfWeek: [] }]), null);
+
+    // Latest / next occurrence lookup (Mon 2026-12-21 14:00)
+    const refNow = new Date(2026, 11, 21, 14, 0, 0, 0);
+    const latest = getLatestScheduledOccurrence(rules, refNow);
+    assert.ok(latest);
+    assert.equal(latest.getFullYear(), 2026);
+    assert.equal(latest.getMonth(), 11);
+    assert.equal(latest.getDate(), 21);
+    assert.equal(latest.getHours(), 3);
+    assert.equal(latest.getMinutes(), 0);
+    const next = getNextScheduledOccurrence(rules, refNow);
+    assert.ok(next);
+    assert.equal(next.getDate(), 21);
+    assert.equal(next.getHours(), 18);
+    assert.equal(next.getMinutes(), 30);
+    console.log('  ✓ backup rules, per-server scope, and flexible schedules');
 
     // World-only backup tests (worlds + dimensions only, including Bukkit splits, custom level-name, MC 26.1+ dimensions, world-container, and extra worlds)
     const worldServer = path.join(root, 'minecraft-servers', 'alex', 'worlds-test');

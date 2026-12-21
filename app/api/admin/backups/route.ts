@@ -9,7 +9,7 @@ import { isBackupRunning } from '@/lib/server/backups/service';
 
 /**
  * GET /api/admin/backups  the default backup rule and, for every server, the rule it follows and its backups
- * PUT /api/admin/backups  { enabled, intervalHours, keep, incremental }  changes the default rule
+ * PUT /api/admin/backups  { enabled, intervalHours, keep, incremental, scheduleMode, schedules }  changes the default rule
  *
  * The rules of single servers are changed through POST /api/server/backups, which is administrators only too.
  */
@@ -39,6 +39,8 @@ export async function GET(request: NextRequest) {
                 ...(server.backupPolicy?.intervalHours !== undefined ? { intervalHours: server.backupPolicy.intervalHours } : {}),
                 ...(server.backupPolicy?.keep !== undefined ? { keep: server.backupPolicy.keep } : {}),
                 scope: server.backupPolicy?.scope === 'full' ? 'full' : 'worlds',
+                scheduleMode: server.backupPolicy?.scheduleMode === 'schedules' ? 'schedules' : 'interval',
+                schedules: server.backupPolicy?.schedules ?? [],
             },
             lastBackupAt: server.lastBackupAt ?? null,
             lastBackupError: server.lastBackupError ?? null,
@@ -53,6 +55,17 @@ export async function PUT(request: NextRequest) {
     const auth = await requireAdmin(request);
     if (auth.response) return auth.response;
     const body = await request.json().catch(() => ({}));
-    await setBackupDefaults({ enabled: body?.enabled, intervalHours: body?.intervalHours, keep: body?.keep, incremental: body?.incremental });
+    try {
+        await setBackupDefaults({
+            enabled: body?.enabled,
+            intervalHours: body?.intervalHours,
+            keep: body?.keep,
+            incremental: body?.incremental,
+            scheduleMode: body?.scheduleMode,
+            schedules: body?.schedules,
+        });
+    } catch (error) {
+        return NextResponse.json({ message: error instanceof Error ? error.message : 'Invalid backup defaults.' }, { status: 400 });
+    }
     return NextResponse.json({ success: true, defaults: await getBackupDefaults() });
 }
