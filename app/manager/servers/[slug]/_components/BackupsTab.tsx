@@ -423,9 +423,9 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             <span>Snapshot engine (this server)</span>
                             <select className={styles.select} value={engine} onChange={event => setEngine(event.target.value as ServerBackupEngineSetting)}>
                                 <option value="default">Follow global default ({engineLabel(defaults?.engine)})</option>
-                                <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
-                                <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
-                                <option value="file-zip">3. File-level incremental zips</option>
+                                <option value="binary-diff">1. Binary diffs (default: every 3h, keep 8)</option>
+                                <option value="chunk-dedup">2. Chunk deduplication (default: every 6h, keep 4)</option>
+                                <option value="file-zip">3. File-level incremental zips (default: every 24h, keep 1)</option>
                             </select>
                         </label>
 

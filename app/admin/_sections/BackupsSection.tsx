@@ -113,12 +113,26 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
     const { showNotification } = useNotifications();
     const [enabled, setEnabled] = useState(data.enabled);
     const [incremental, setIncremental] = useState(data.incremental);
-    const [engine, setEngine] = useState<BackupEngine>(data.engine ?? 'file-zip');
+    const [engine, setEngine] = useState<BackupEngine>(data.engine ?? 'binary-diff');
     const [hours, setHours] = useState(String(data.intervalHours));
     const [scheduleMode, setScheduleMode] = useState<BackupScheduleMode>(data.scheduleMode ?? 'interval');
     const [schedules, setSchedules] = useState<BackupScheduleRule[]>(data.schedules ?? []);
     const [keep, setKeep] = useState(String(data.keep));
     const [saving, setSaving] = useState(false);
+
+    const handleEngineChange = (next: BackupEngine) => {
+        setEngine(next);
+        if (next === 'binary-diff') {
+            setHours('3');
+            setKeep('8');
+        } else if (next === 'chunk-dedup') {
+            setHours('6');
+            setKeep('4');
+        } else {
+            setHours('24');
+            setKeep('1');
+        }
+    };
 
     const save = async () => {
         setSaving(true);
@@ -152,12 +166,12 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
                     <span className={styles.hint}>Enabled by default: stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip.</span>
                 </label>
                 <label className={styles.field}>Default snapshot engine
-                    <select className={styles.input} value={engine} onChange={event => setEngine(event.target.value as BackupEngine)}>
-                        <option value="binary-diff">1. Binary diffs (byte-level patches)</option>
-                        <option value="chunk-dedup">2. Chunk deduplication (content-defined blocks)</option>
-                        <option value="file-zip">3. File-level incremental zips (default)</option>
+                    <select className={styles.input} value={engine} onChange={event => handleEngineChange(event.target.value as BackupEngine)}>
+                        <option value="binary-diff">1. Binary diffs (default: every 3h, keep 8)</option>
+                        <option value="chunk-dedup">2. Chunk deduplication (default: every 6h, keep 4)</option>
+                        <option value="file-zip">3. File-level incremental zips (default: every 24h, keep 1)</option>
                     </select>
-                    <span className={styles.hint}>Can be overridden per server. Downloads always produce a standard zip regardless of engine.</span>
+                    <span className={styles.hint}>Switching updates the recommended interval and retention above. Downloads always produce a standard zip regardless of engine.</span>
                 </label>
                 <label className={styles.field}>Automatic backups kept
                     <input className={styles.input} type="number" min={1} max={100} value={keep} onChange={event => setKeep(event.target.value)} />

@@ -97,13 +97,25 @@ async function main() {
     assert.equal(redactKnownSecrets(Buffer.from('a short'), ['short']).toString(), 'a short', 'short values are not treated as secrets');
     assert.equal(redactKnownSecrets(Buffer.from(`x ${SECRET} y`), [SECRET]).toString(), 'x  y');
 
-    const defaults = { enabled: true, intervalHours: 24, keep: 7, incremental: true, engine: 'file-zip' as const, scheduleMode: 'interval' as const, schedules: [] };
+    const defaults = { enabled: true, intervalHours: 3, keep: 8, incremental: true, engine: 'binary-diff' as const, scheduleMode: 'interval' as const, schedules: [] };
     assert.deepEqual(effectivePolicy({}, defaults), { ...defaults, source: 'default', scope: 'worlds' });
     assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off' } }, defaults), { ...defaults, enabled: false, source: 'off', scope: 'worlds' });
-    assert.deepEqual(effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full', engine: 'chunk-dedup' } }, defaults), { ...defaults, enabled: false, engine: 'chunk-dedup', source: 'off', scope: 'full' });
+    // Per-engine default schedules when a server overrides engine without a custom schedule
+    assert.deepEqual(
+        effectivePolicy({ backupPolicy: { mode: 'default', scope: 'worlds', engine: 'chunk-dedup' } }, defaults),
+        { ...defaults, intervalHours: 6, keep: 4, engine: 'chunk-dedup', source: 'default', scope: 'worlds' },
+    );
+    assert.deepEqual(
+        effectivePolicy({ backupPolicy: { mode: 'default', scope: 'worlds', engine: 'file-zip' } }, defaults),
+        { ...defaults, intervalHours: 24, keep: 1, engine: 'file-zip', source: 'default', scope: 'worlds' },
+    );
+    assert.deepEqual(
+        effectivePolicy({ backupPolicy: { mode: 'off', scope: 'full', engine: 'chunk-dedup' } }, defaults),
+        { ...defaults, enabled: false, intervalHours: 6, keep: 4, engine: 'chunk-dedup', source: 'off', scope: 'full' },
+    );
     assert.deepEqual(
         effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3 } }, defaults),
-        { enabled: true, intervalHours: 6, keep: 3, incremental: true, engine: 'file-zip', scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'worlds' },
+        { enabled: true, intervalHours: 6, keep: 3, incremental: true, engine: 'binary-diff', scheduleMode: 'interval', schedules: [], source: 'custom', scope: 'worlds' },
     );
     assert.deepEqual(
         effectivePolicy({ backupPolicy: { mode: 'custom', intervalHours: 6, keep: 3, scope: 'full', engine: 'binary-diff' } }, { ...defaults, incremental: false }),

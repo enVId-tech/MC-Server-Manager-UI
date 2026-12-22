@@ -12,13 +12,20 @@ export const BACKUP_ENGINE_LABELS: Record<BackupEngine, string> = {
     'file-zip': '3. File-level incremental zips',
 };
 
+/** Default interval and retention per backup engine. */
+export const ENGINE_DEFAULT_SCHEDULES: Record<BackupEngine, { intervalHours: number; keep: number }> = {
+    'binary-diff': { intervalHours: 3, keep: 8 },
+    'chunk-dedup': { intervalHours: 6, keep: 4 },
+    'file-zip': { intervalHours: 24, keep: 1 },
+};
+
 export interface BackupDefaults {
     enabled: boolean;
     intervalHours: number;
     keep: number;
     /** Use incremental snapshots (default true) or save each backup wholly as a standalone zip (false) */
     incremental: boolean;
-    /** Default incremental snapshot engine: 'binary-diff' (1), 'chunk-dedup' (2), or 'file-zip' (3) */
+    /** Default incremental snapshot engine: 'binary-diff' (1, default), 'chunk-dedup' (2), or 'file-zip' (3) */
     engine: BackupEngine;
     /** Whether default automatic backups use fixed hour intervals or specific times/dates */
     scheduleMode: BackupScheduleMode;
@@ -31,10 +38,10 @@ export const BACKUP_LIMITS = { intervalHours: { min: 5 / 60, max: 1440 }, keep: 
 
 const FALLBACK: BackupDefaults = {
     enabled: true,
-    intervalHours: 24,
-    keep: 7,
+    intervalHours: ENGINE_DEFAULT_SCHEDULES['binary-diff'].intervalHours,
+    keep: ENGINE_DEFAULT_SCHEDULES['binary-diff'].keep,
     incremental: true,
-    engine: 'file-zip',
+    engine: 'binary-diff',
     scheduleMode: 'interval',
     schedules: [],
 };
@@ -85,12 +92,14 @@ export async function getBackupDefaults(): Promise<BackupDefaults> {
         backupScheduleMode?: BackupScheduleMode;
         backupSchedules?: BackupScheduleRule[];
     }>();
+    const engine = normalizeEngine(settings?.backupEngine) ?? FALLBACK.engine;
+    const enginePreset = ENGINE_DEFAULT_SCHEDULES[engine];
     return {
         enabled: settings?.backupEnabled ?? FALLBACK.enabled,
-        intervalHours: settings?.backupIntervalHours ?? FALLBACK.intervalHours,
-        keep: settings?.backupKeep ?? FALLBACK.keep,
+        intervalHours: settings?.backupIntervalHours ?? enginePreset.intervalHours,
+        keep: settings?.backupKeep ?? enginePreset.keep,
         incremental: settings?.backupIncremental ?? FALLBACK.incremental,
-        engine: normalizeEngine(settings?.backupEngine) ?? FALLBACK.engine,
+        engine,
         scheduleMode: settings?.backupScheduleMode === 'schedules' ? 'schedules' : 'interval',
         schedules: cleanSchedules(settings?.backupSchedules) ?? [],
     };
@@ -117,6 +126,8 @@ export async function setBackupDefaults(
         const engine = normalizeEngine(update.engine);
         if (!engine) throw new Error('Backup engine must be binary-diff, chunk-dedup, or file-zip.');
         set.backupEngine = engine;
+        if (update.intervalHours === undefined) set.backupIntervalHours = ENGINE_DEFAULT_SCHEDULES[engine].intervalHours;
+        if (update.keep === undefined) set.backupKeep = ENGINE_DEFAULT_SCHEDULES[engine].keep;
     }
     if (update.scheduleMode !== undefined) {
         const mode = normalizeScheduleMode(update.scheduleMode);
@@ -149,12 +160,17 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
     const policy = server.backupPolicy;
     const scope: BackupScope = policy?.scope === 'full' ? 'full' : 'worlds';
     const incremental = defaults.incremental;
-    const engine: BackupEngine = normalizeEngine(policy?.engine) ?? defaults.engine;
+    const explicitEngine = normalizeEngine(policy?.engine);
+    const engine: BackupEngine = explicitEngine ?? defaults.engine;
+    const enginePreset = explicitEngine && explicitEngine !== defaults.engine
+        ? ENGINE_DEFAULT_SCHEDULES[explicitEngine]
+        : { intervalHours: defaults.intervalHours, keep: defaults.keep };
+
     if (policy?.mode === 'off') {
         return {
             enabled: false,
-            intervalHours: defaults.intervalHours,
-            keep: defaults.keep,
+            intervalHours: enginePreset.intervalHours,
+            keep: enginePreset.keep,
             incremental,
             engine,
             scheduleMode: defaults.scheduleMode,
@@ -167,8 +183,8 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
         const scheduleMode: BackupScheduleMode = policy.scheduleMode === 'schedules' ? 'schedules' : 'interval';
         return {
             enabled: true,
-            intervalHours: clampHours(policy.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, defaults.intervalHours),
-            keep: clamp(policy.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, defaults.keep),
+            intervalHours: clampHours(policy.intervalHours, BACKUP_LIMITS.intervalHours.min, BACKUP_LIMITS.intervalHours.max, enginePreset.intervalHours),
+            keep: clamp(policy.keep, BACKUP_LIMITS.keep.min, BACKUP_LIMITS.keep.max, enginePreset.keep),
             incremental,
             engine,
             scheduleMode,
@@ -177,7 +193,14 @@ export function effectivePolicy(server: Pick<IServer, 'backupPolicy'>, defaults:
             scope,
         };
     }
-    return { ...defaults, engine, source: 'default', scope };
+    return {
+        ...defaults,
+        intervalHours: enginePreset.intervalHours,
+        keep: enginePreset.keep,
+        engine,
+        source: 'default',
+        scope,
+    };
 }
 
 /** Normalises a policy sent by an administrator. Preserves omitted fields from `existing` when toggling scope, engine, or schedule independently. */
