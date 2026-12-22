@@ -11,7 +11,15 @@ import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
 import { createBackupStream, createChunkDedupSnapshot, createSnapshotStream, findWorldFolders, type BackupScope } from '@/lib/server/backup';
-import { createChunkDedupZipStream, garbageCollectChunks } from './chunkStore';
+import { createChunkDedupZipStream, garbageCollectChunks, reconstructFileFromChunks } from './chunkStore';
+import {
+    applyDifferentialRestore,
+    applyDifferentialRestoreFromZip,
+    findSnapshotsAfter,
+    type RestoreStats,
+    type SnapshotChainRecord,
+} from './restore';
+import { clearStartGuard } from '@/lib/server/startGuard';
 import { getContainerName } from '@/lib/server/containerNames';
 import { getServerFolderPath } from '@/lib/server/serverPaths';
 import { listProxies } from '@/lib/server/network/service';
@@ -820,6 +828,204 @@ export async function deleteBackup(backup: IBackup, options?: { foldIntoParent?:
     await deleteBackupFile(backup);
     await deleteManifest(id);
     await Backup.deleteOne({ _id: backup._id });
+}
+
+export interface RollbackResult {
+    stats: RestoreStats;
+    snapshotsDeleted: number;
+    restarted: boolean;
+}
+
+/** Converts a list of Backup documents into pure records for `findSnapshotsAfter`. */
+export function toSnapshotChainRecords(backups: Array<Pick<IBackup, '_id' | 'snapshotType' | 'engine' | 'scope' | 'location' | 'parentId' | 'createdAt'>>): SnapshotChainRecord[] {
+    return backups.map(item => ({
+        id: String(item._id),
+        snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+        engine: (item.engine ?? 'file-zip') as 'binary-diff' | 'chunk-dedup' | 'file-zip',
+        scope: item.scope === 'worlds' ? 'worlds' : 'full',
+        location: item.location === 'custom' ? 'custom' : 'storage',
+        parentId: item.parentId ?? null,
+        createdAtMs: new Date(item.createdAt).getTime(),
+    }));
+}
+
+/**
+ * Stops the server container, differentially restores ONLY changed/missing files back to `targetBackup`
+ * (deleting only extra files added afterwards within scope), deletes all newer incremental snapshots after
+ * that point, and starts the server again.
+ */
+export async function rollbackServerToBackup(server: IServer, targetBackup: IBackup): Promise<RollbackResult> {
+    await dbConnect();
+    if (running.has(server.uniqueId)) {
+        throw new Error('A backup or rollback is already running for this server.');
+    }
+    running.add(server.uniqueId);
+
+    let environmentId: number | null = null;
+    let containerId: string | null = null;
+    let wasRunning = false;
+    let restarted = false;
+
+    const cleanups: Array<() => Promise<void>> = [];
+    const cleanupAll = async () => {
+        for (const fn of cleanups) await fn().catch(() => undefined);
+        cleanups.length = 0;
+    };
+
+    try {
+        const base = getServerFolderPath(server, server.email);
+        if (!(await serverStorage.exists(base))) {
+            throw new Error('The server folder was not found.');
+        }
+
+        // 1. Validate target backup files & manifests BEFORE stopping the server
+        const scope: BackupScope = targetBackup.scope === 'worlds' ? 'worlds' : 'full';
+        const location: BackupLocation = targetBackup.location === 'custom' ? 'custom' : 'storage';
+        const targetEngine = targetBackup.engine ?? 'file-zip';
+        const targetId = String(targetBackup._id);
+
+        const allBackups = await Backup.find({ serverId: server.uniqueId });
+        const byId = new Map(allBackups.map(item => [String(item._id), item]));
+        const chainRecords = toSnapshotChainRecords(allBackups);
+
+        let preparedChunkManifest: SnapshotManifest | null = null;
+        const preparedChainReaders: StreamingZipReader[] = [];
+        const preparedLayerMeta: Array<{ deleted: string[]; patched?: string[] }> = [];
+        let preparedEffective: Record<string, SnapshotFileEntry> | null = null;
+        let preparedFullZipPath: string | null = null;
+
+        if (targetEngine === 'chunk-dedup') {
+            preparedChunkManifest = await loadManifest(targetId);
+            if (!preparedChunkManifest) {
+                throw new Error('Snapshot manifest is missing for this backup.');
+            }
+        } else if (targetBackup.snapshotType === 'base' || targetBackup.snapshotType === 'delta') {
+            const chainNodes = resolveChain(
+                allBackups.map(item => ({
+                    id: String(item._id),
+                    snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+                    parentId: item.parentId ?? null,
+                })),
+                targetId,
+            );
+            const manifests: SnapshotManifest[] = [];
+            for (const node of chainNodes) {
+                const doc = byId.get(node.id);
+                const manifest = await loadManifest(node.id);
+                if (!doc || !manifest) {
+                    throw new Error(`Snapshot data is missing for ${node.id}.`);
+                }
+                const mat = await materializeZipPath(doc);
+                if (mat.cleanup) cleanups.push(mat.cleanup);
+                preparedChainReaders.push(await StreamingZipReader.open(mat.zipPath));
+                preparedLayerMeta.push({ deleted: manifest.deleted, patched: manifest.patched });
+                manifests.push(manifest);
+            }
+            preparedEffective = computeEffectiveManifest(manifests);
+        } else {
+            const mat = await materializeZipPath(targetBackup);
+            if (mat.cleanup) cleanups.push(mat.cleanup);
+            preparedFullZipPath = mat.zipPath;
+        }
+
+        // 2. Shut down the server container if it exists and is running
+        try {
+            environmentId = await portainer.getValidEnvironmentId(
+                server.environmentId ?? (process.env.PORTAINER_ENV_ID ? parseInt(process.env.PORTAINER_ENV_ID, 10) : null),
+            );
+            const container = await portainer.getContainerByIdentifier(getContainerName(server), environmentId);
+            if (container) {
+                containerId = container.Id;
+                wasRunning = container.State === 'running';
+                if (wasRunning) {
+                    await Server.updateOne({ _id: server._id }, { $set: { transition: { action: 'stopping', at: new Date() } } });
+                    await portainer.stopContainer(container.Id, environmentId, 20);
+                    await Server.updateOne({ _id: server._id }, { $set: { isOnline: false }, $unset: { transition: '' } });
+                }
+            }
+        } catch (stopError) {
+            await Server.updateOne({ _id: server._id }, { $unset: { transition: '' } }).catch(() => undefined);
+            if (wasRunning) throw stopError;
+            console.warn(`[rollback] could not inspect/stop container for ${server.serverName}:`, stopError instanceof Error ? stopError.message : stopError);
+        }
+
+        // 3. Apply fast differential restore (only changed/missing files written, only extra files removed)
+        let stats: RestoreStats;
+        if (targetEngine === 'chunk-dedup' && preparedChunkManifest) {
+            const manifestEntries = preparedChunkManifest.entries;
+            stats = await applyDifferentialRestore(
+                base,
+                manifestEntries,
+                async (rel) => reconstructFileFromChunks(location, manifestEntries[rel]?.chunks ?? []),
+                scope,
+            );
+        } else if (preparedEffective) {
+            stats = await applyDifferentialRestore(
+                base,
+                preparedEffective,
+                async (rel) => readFileFromChain(preparedChainReaders, preparedLayerMeta, rel),
+                scope,
+            );
+        } else if (preparedFullZipPath) {
+            stats = await applyDifferentialRestoreFromZip(base, preparedFullZipPath, scope);
+        } else {
+            throw new Error('Could not prepare backup data for rollback.');
+        }
+
+        // 4. Delete all incremental snapshots strictly after the target backup point
+        const newerRecords = findSnapshotsAfter(chainRecords, targetId);
+        let deletedChunkSnapshot = false;
+        for (const rec of newerRecords) {
+            const doc = byId.get(rec.id);
+            if (!doc) continue;
+            if (doc.engine === 'chunk-dedup') {
+                deletedChunkSnapshot = true;
+            } else {
+                await deleteBackupFile(doc).catch(() => undefined);
+            }
+            await deleteManifest(rec.id).catch(() => undefined);
+            await Backup.deleteOne({ _id: doc._id });
+        }
+        if (deletedChunkSnapshot) {
+            await gcChunksForLocation(location);
+        }
+
+        // 5. Start the server again if it has a container
+        if (containerId && environmentId !== null) {
+            try {
+                if (server.startGuard) {
+                    await clearStartGuard(server.uniqueId, containerId, environmentId);
+                }
+                await portainer.startContainer(containerId, environmentId);
+                await Server.updateOne(
+                    { _id: server._id },
+                    { $set: { isOnline: true, transition: { action: 'starting', at: new Date() } } },
+                );
+                restarted = true;
+            } catch (startError) {
+                console.warn(`[rollback] restored files but could not restart ${server.serverName}:`, startError instanceof Error ? startError.message : startError);
+            }
+        }
+
+        return { stats, snapshotsDeleted: newerRecords.length, restarted };
+    } catch (error) {
+        // Best effort restart if we stopped a running server before hitting a restore error
+        if (wasRunning && containerId && environmentId !== null && !restarted) {
+            try {
+                await portainer.startContainer(containerId, environmentId);
+                await Server.updateOne(
+                    { _id: server._id },
+                    { $set: { isOnline: true, transition: { action: 'starting', at: new Date() } } },
+                );
+            } catch {
+                // Leave original error intact
+            }
+        }
+        throw error;
+    } finally {
+        await cleanupAll();
+        running.delete(server.uniqueId);
+    }
 }
 
 /** Deletes every backup of a server without unnecessary merging, for when the server itself is deleted. */

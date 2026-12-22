@@ -18,6 +18,7 @@ async function main() {
     process.env.STORAGE_BACKEND = 'local';
     process.env.LOCAL_STORAGE_PATH = root;
     const { createBackupStream, createChunkDedupSnapshot, createSnapshotStream, findWorldFolders, redactKnownSecrets } = await import('../lib/server/backup');
+    const { applyDifferentialRestore, applyDifferentialRestoreFromZip, findSnapshotsAfter } = await import('../lib/server/backups/restore');
     const { applyBinaryPatch, createBinaryPatch, isBinaryPatch } = await import('../lib/server/backups/binaryDiff');
     const { chunkBuffer, createChunkDedupZipStream, garbageCollectChunks, reconstructFileFromChunks, storeChunk } = await import('../lib/server/backups/chunkStore');
     const {
@@ -542,6 +543,72 @@ async function main() {
         const stillWorks = await reconstructFileFromChunks('storage', dedup2.manifest.entries['world/region/r.0.0.mca'].chunks!);
         assert.ok(stillWorks.equals(mcaTarget2));
         console.log('  ✓ engine 2: chunk deduplication, zero-byte duplicate, reconstruction, and GC');
+
+        // Differential rollback tests (skips unchanged files, restores modified/deleted, removes newer files, preserves out-of-scope files)
+        const rbSrv = path.join(root, 'minecraft-servers', 'alex', 'rb-srv');
+        const writeRb = async (rel: string, content: string | Buffer) => {
+            await fs.mkdir(path.dirname(path.join(rbSrv, rel)), { recursive: true });
+            await fs.writeFile(path.join(rbSrv, rel), content);
+        };
+        await writeRb('server.properties', 'level-name=world\n');
+        await writeRb('plugins/KeepMe.jar', 'keep-plugin');
+        await writeRb('world/level.dat', 'rb-v1');
+        await writeRb('world/old.dat', 'rb-old');
+        await writeRb('world/region/r.0.0.mca', largeRegion);
+
+        const rbBasePath = path.join(snapDir, 'rb-base.zip');
+        const rbBase = await writeHandleToZip(
+            createSnapshotStream('/minecraft-servers/alex/rb-srv', { scope: 'worlds', engine: 'file-zip' }),
+            rbBasePath,
+        );
+        const rbBaseReader = await StreamingZipReader.open(rbBasePath);
+        const rbBaseEff = computeEffectiveManifest([rbBase.manifest]);
+
+        // Advance server to future state (leave largeRegion untouched on disk!)
+        await writeRb('world/level.dat', 'rb-v2-future');
+        await writeRb('world/future-extra.dat', 'remove-on-rollback');
+        await fs.rm(path.join(rbSrv, 'world/old.dat'));
+
+        const stats = await applyDifferentialRestore(
+            '/minecraft-servers/alex/rb-srv',
+            rbBaseEff,
+            async (rel) => rbBaseReader.readEntryBuffer(rel),
+            'worlds',
+        );
+        assert.equal(stats.filesSkipped, 1, 'unchanged large region file was skipped without rewriting');
+        assert.equal(stats.filesRestored, 2, 'only modified and deleted files were restored');
+        assert.equal(stats.filesRemoved, 1, 'only newer file was removed');
+        assert.equal(await fs.readFile(path.join(rbSrv, 'world/level.dat'), 'utf8'), 'rb-v1');
+        assert.equal(await fs.readFile(path.join(rbSrv, 'world/old.dat'), 'utf8'), 'rb-old');
+        assert.equal(await fs.readFile(path.join(rbSrv, 'plugins/KeepMe.jar'), 'utf8'), 'keep-plugin');
+        assert.equal(await fs.access(path.join(rbSrv, 'world/future-extra.dat')).then(() => true, () => false), false);
+
+        // Standalone zip differential rollback (CRC32 comparison)
+        await writeRb('world/level.dat', 'rb-v3');
+        await writeRb('world/extra2.dat', 'remove-again');
+        const zipStats = await applyDifferentialRestoreFromZip('/minecraft-servers/alex/rb-srv', rbBasePath, 'worlds');
+        assert.equal(zipStats.filesSkipped, 2, 'unchanged region and old.dat skipped by CRC32');
+        assert.equal(zipStats.filesRestored, 1, 'only changed level.dat rewritten');
+        assert.equal(zipStats.filesRemoved, 1, 'only extra2.dat removed');
+        assert.equal(await fs.readFile(path.join(rbSrv, 'world/level.dat'), 'utf8'), 'rb-v1');
+
+        // findSnapshotsAfter finds descendants for chained engines and newer entries for chunk-dedup
+        const chainRecs = [
+            { id: 'c0', snapshotType: 'base' as const, engine: 'file-zip' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: null, createdAtMs: 100 },
+            { id: 'c1', snapshotType: 'delta' as const, engine: 'file-zip' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: 'c0', createdAtMs: 200 },
+            { id: 'c2', snapshotType: 'delta' as const, engine: 'file-zip' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: 'c1', createdAtMs: 300 },
+            { id: 'f0', snapshotType: 'full' as const, engine: 'file-zip' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: null, createdAtMs: 400 },
+            { id: 'd0', snapshotType: 'base' as const, engine: 'chunk-dedup' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: null, createdAtMs: 100 },
+            { id: 'd1', snapshotType: 'delta' as const, engine: 'chunk-dedup' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: null, createdAtMs: 200 },
+            { id: 'd2', snapshotType: 'delta' as const, engine: 'chunk-dedup' as const, scope: 'worlds' as const, location: 'storage' as const, parentId: null, createdAtMs: 300 },
+        ];
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'c0').map(r => r.id), ['c2', 'c1']);
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'c1').map(r => r.id), ['c2']);
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'c2').map(r => r.id), []);
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'f0').map(r => r.id), []);
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'd0').map(r => r.id), ['d2', 'd1']);
+        assert.deepEqual(findSnapshotsAfter(chainRecs, 'd1').map(r => r.id), ['d2']);
+        console.log('  ✓ differential rollback (manifest, standalone zip CRC32, and newer snapshot cleanup)');
     } finally {
         await fs.rm(snapDir, { recursive: true, force: true });
     }

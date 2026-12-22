@@ -4,9 +4,10 @@ import Backup from '@/lib/objects/Backup';
 import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
+import { findSnapshotsAfter } from '@/lib/server/backups/restore';
 import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeEngine, normalizeScope } from '@/lib/server/backups/settings';
-import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, type BackupRunMode } from '@/lib/server/backups/service';
+import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
 async function resolve(request: NextRequest, identifier: string | null | undefined) {
@@ -34,6 +35,7 @@ export async function GET(request: NextRequest) {
         const { user, server } = found;
 
         const [defaults, backups] = await Promise.all([getBackupDefaults(), Backup.find({ serverId: server.uniqueId }).sort({ createdAt: -1 })]);
+        const chainRecords = toSnapshotChainRecords(backups);
         const policy = effectivePolicy(server, defaults);
         const last = server.lastBackupAt ? new Date(server.lastBackupAt).getTime() : null;
         const nextBackupAt = !policy.enabled
@@ -74,6 +76,7 @@ export async function GET(request: NextRequest) {
                 fileCount: item.fileCount ?? null,
                 changedFiles: item.changedFiles ?? null,
                 deletedFiles: item.deletedFiles ?? null,
+                newerCount: findSnapshotsAfter(chainRecords, String(item._id)).length,
                 createdAt: item.createdAt,
             })),
         });
