@@ -284,6 +284,8 @@ On TrueNAS SCALE create a user with that UID under *Credentials → Local Users*
 
 This project is licensed under the MIT License - see the [LICENSE](./LICENSE) file for details.
 
+> **Third-party asset exclusion:** The Minecraft Education Edition join-code icon PNGs under [`public/edu-icons/`](./public/edu-icons) are excluded from the MIT License. They remain the property of Microsoft Corporation / Mojang Studios and are subject to their respective terms and usage guidelines.
+
 ## ⚠️ Legal Disclaimer (Again)
 
 This website and repository/codebase is not an official Minecraft website and is not associated with Mojang Studios or Microsoft. All product and company names are trademarks or registered trademarks of their respective holders. Use of these names does not imply any affiliation or endorsement by them.
