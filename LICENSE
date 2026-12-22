@@ -19,3 +19,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Exclusion of Third-Party Assets
+
+The MIT License above does NOT apply to the Minecraft Education Edition join-code
+icon files located in `public/edu-icons/*.png`:
+
+- public/edu-icons/agent.png
+- public/edu-icons/alex.png
+- public/edu-icons/apple.png
+- public/edu-icons/balloon.png
+- public/edu-icons/book.png
+- public/edu-icons/cake.png
+- public/edu-icons/carrot.png
+- public/edu-icons/cookie.png
+- public/edu-icons/fish.png
+- public/edu-icons/llama.png
+- public/edu-icons/map.png
+- public/edu-icons/panda.png
+- public/edu-icons/pickaxe.png
+- public/edu-icons/potion.png
+- public/edu-icons/rail.png
+- public/edu-icons/sign.png
+- public/edu-icons/steve.png
+- public/edu-icons/water-bucket.png
+
+These image files are the property of Microsoft Corporation / Mojang Studios and
+are subject to Microsoft's and Mojang's own copyright, trademark, and usage
+terms (including the Minecraft Usage Guidelines). They are not relicensed under
+the MIT License, and no rights to redistribute or use them independently are
+granted by this license.
