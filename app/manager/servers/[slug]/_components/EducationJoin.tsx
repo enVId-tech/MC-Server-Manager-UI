@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { FaSyncAlt } from 'react-icons/fa';
 import styles from '../dashboard.module.scss';
 import { CopyButton } from './OverviewTab';
-import { eduIcon } from './eduIcons';
+import { eduIcon, eduIconSrc } from './eduIcons';
 
 interface EduInfo {
     links: string[];
@@ -55,12 +55,19 @@ export default function EducationJoin({ uniqueId }: { uniqueId: string }) {
                     <div>
                         {code.label && <span className={styles.addressLabel}>{code.label}</span>}
                         <div className={styles.eduIcons} role="list" aria-label={code.icons.join(', ')}>
-                            {code.icons.map((icon, index) => (
-                                <span key={index} className={styles.eduIcon} role="listitem">
-                                    <span className={styles.eduIconPicture} aria-hidden="true">{eduIcon(icon)}</span>
-                                    <span>{icon}</span>
-                                </span>
-                            ))}
+                            {code.icons.map((icon, index) => {
+                                const src = eduIconSrc(icon);
+                                return (
+                                    <span key={index} className={styles.eduIcon} role="listitem">
+                                        {src ? (
+                                            <img src={src} alt={icon} className={styles.eduIconImg} width={36} height={36} />
+                                        ) : (
+                                            <span className={styles.eduIconPicture} aria-hidden="true">{eduIcon(icon)}</span>
+                                        )}
+                                        <span>{icon}</span>
+                                    </span>
+                                );
+                            })}
                         </div>
                     </div>
                     <CopyButton value={code.icons.join(', ')} />

@@ -1162,6 +1162,15 @@ $coral-accent: #ef4444;
     font-size: 1.75rem;
     line-height: 1.2;
   }
+
+  .eduIconImg {
+    width: 2.25rem;
+    height: 2.25rem;
+    margin-bottom: 0.2rem;
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
 }
 
 // Player management tab -------------------------------------------------------
