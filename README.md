@@ -2,6 +2,10 @@
 
 A comprehensive web application for creating, deploying, and managing Minecraft servers with advanced configuration options, real-time monitoring, and automated infrastructure management.
 
+## ⚠️ Legal Disclaimer
+
+This website and repository/codebase is not an official Minecraft website and is not associated with Mojang Studios or Microsoft. All product and company names are trademarks or registered trademarks of their respective holders. Use of these names does not imply any affiliation or endorsement by them.
+
 ## 🚀 Overview
 
 MC Server Creator is a full-stack Next.js application that provides users with a complete solution for managing Minecraft servers. From initial creation with custom configurations to ongoing management through an intuitive dashboard, this platform streamlines the entire server lifecycle.
@@ -280,7 +284,7 @@ On TrueNAS SCALE create a user with that UID under *Credentials → Local Users*
 
 This project is licensed under the MIT License - see the [LICENSE](./LICENSE) file for details.
 
-## ⚠️ Legal Disclaimer
+## ⚠️ Legal Disclaimer (Again)
 
 This website and repository/codebase is not an official Minecraft website and is not associated with Mojang Studios or Microsoft. All product and company names are trademarks or registered trademarks of their respective holders. Use of these names does not imply any affiliation or endorsement by them.
 
