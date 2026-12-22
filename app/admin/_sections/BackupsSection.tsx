@@ -70,6 +70,7 @@ interface BackupItem {
     fileCount?: number | null;
     changedFiles?: number | null;
     deletedFiles?: number | null;
+    newerCount?: number;
     createdAt: string;
 }
 
@@ -243,6 +244,29 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
         await loadBackups();
     };
 
+    const rollbackTo = (item: BackupItem) => {
+        const newer = item.newerCount ?? 0;
+        const newerWarning = newer > 0
+            ? ` All ${newer} newer incremental backup${newer === 1 ? '' : 's'} created after this point will be PERMANENTLY DELETED.`
+            : '';
+        showConfirmDialog({
+            title: 'Roll back server to backup',
+            message: `This will shut down ${server.serverName}, roll back only the files that changed since ${new Date(item.createdAt).toLocaleString()} (${item.scope === 'worlds' ? 'worlds & dimensions' : 'entire server'}), and start the server again.${newerWarning} This cannot be undone.`,
+            confirmText: 'Roll back now',
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy(`restore-${item.id}`);
+                showNotification({ type: 'info', title: 'Rollback', message: `Stopping ${server.serverName} and rolling back changed files…` });
+                const { ok, body } = await adminSend('/api/server/backups/restore', 'POST', { uniqueId: server.uniqueId, id: item.id });
+                setBusy(null);
+                showNotification({ type: ok ? 'success' : 'error', title: 'Rollback', message: body.message ?? (ok ? 'Rollback complete.' : 'Could not roll back server.') });
+                onChanged();
+                await loadBackups();
+            },
+        });
+    };
+
     const remove = (item: BackupItem) => {
         const note = item.snapshotType === 'base'
             ? ' If a newer incremental snapshot depends on this base, it will be merged into that snapshot first so later snapshots remain intact.'
@@ -387,6 +411,14 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                                     </td>
                                     <td style={{ display: 'flex', gap: '0.4rem', justifyContent: 'flex-end' }}>
                                         <a className={`${styles.btn} ${styles.small}`} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(server.uniqueId)}&id=${item.id}`} download>Download</a>
+                                        <button
+                                            className={`${styles.btn} ${styles.small}`}
+                                            style={{ borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24', whiteSpace: 'nowrap' }}
+                                            disabled={busy !== null || server.running}
+                                            onClick={() => rollbackTo(item)}
+                                        >
+                                            {busy === `restore-${item.id}` ? 'Rolling back…' : 'Roll back'}
+                                        </button>
                                         {canAdminDeleteBackup(item) && (
                                             <button className={`${styles.btn} ${styles.small} ${styles.danger}`} onClick={() => remove(item)}>Delete</button>
                                         )}

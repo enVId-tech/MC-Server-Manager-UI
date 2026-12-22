@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FaArchive, FaClock, FaDownload, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
+import { FaArchive, FaClock, FaDownload, FaHistory, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import BackupScheduleEditor from '@/app/_components/BackupScheduleEditor/BackupScheduleEditor';
 import { summarizeSchedules, type BackupScheduleMode, type BackupScheduleRule } from '@/lib/server/backups/schedule';
@@ -31,6 +31,7 @@ interface BackupItem {
     fileCount?: number | null;
     changedFiles?: number | null;
     deletedFiles?: number | null;
+    newerCount?: number;
     createdAt: string;
 }
 
@@ -256,6 +257,44 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         });
     };
 
+    const rollbackTo = (item: BackupItem) => {
+        const newer = item.newerCount ?? 0;
+        const newerWarning = newer > 0
+            ? ` All ${newer} newer incremental backup${newer === 1 ? '' : 's'} created after this point will be PERMANENTLY DELETED.`
+            : '';
+        showConfirmDialog({
+            title: 'Roll back server to backup',
+            message: `This will shut down the server, roll back only the files that changed since ${new Date(item.createdAt).toLocaleString()} (${item.scope === 'worlds' ? 'worlds & dimensions' : 'entire server'}), and start the server again.${newerWarning} This cannot be undone.`,
+            confirmText: 'Roll back now',
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy(`restore-${item.id}`);
+                showNotification({
+                    type: 'info',
+                    title: 'Rollback',
+                    message: 'Stopping server and rolling back changed files…',
+                });
+                try {
+                    const response = await fetch('/api/server/backups/restore', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ uniqueId, id: item.id }),
+                    });
+                    const body = await response.json().catch(() => ({}));
+                    showNotification({
+                        type: response.ok ? 'success' : 'error',
+                        title: 'Rollback',
+                        message: body.message ?? (response.ok ? 'Rollback complete.' : 'Could not roll back server.'),
+                    });
+                    await load();
+                } finally {
+                    setBusy(null);
+                }
+            },
+        });
+    };
+
     if (error) return <div className={`${styles.notice} ${styles.error}`}>{error}</div>;
     if (!data) return <div className={styles.card}><div className={styles.loading}>Reading the backups…</div></div>;
 
@@ -467,6 +506,15 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             <a className={`${styles.btn} ${styles.small}`} style={{ whiteSpace: 'nowrap' }} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
                                 <FaDownload aria-hidden="true" /> Download
                             </a>
+                            <button
+                                className={`${styles.btn} ${styles.small}`}
+                                style={{ whiteSpace: 'nowrap', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
+                                disabled={busy !== null || data.running}
+                                onClick={() => rollbackTo(item)}
+                                aria-label={`Roll back server to backup from ${new Date(item.createdAt).toLocaleString()}`}
+                            >
+                                <FaHistory aria-hidden="true" /> {busy === `restore-${item.id}` ? 'Rolling back…' : 'Roll back'}
+                            </button>
                             {isAdmin && canAdminDeleteBackup(item) && (
                                 <button
                                     className={`${styles.btn} ${styles.small} ${styles.danger}`}
