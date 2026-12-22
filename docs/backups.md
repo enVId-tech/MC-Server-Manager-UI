@@ -52,8 +52,9 @@ The **Default rule** card applies to every server without a rule of its own:
 | --- | --- | --- |
 | **Back up servers automatically** | on | Turns the schedule on or off for all servers that follow the default. |
 | **Use incremental snapshots** | on | Stores a base snapshot once, then only changed files after that (stitched together automatically on download). Turn off to save every backup wholly as a standalone zip. |
-| **Schedule timing** | Every N hours | Choose fixed intervals (from **5 minutes** up to **2 months / 60 days / 1440 hours**) or **Specific times and dates** (multiple **Daily**, **Weekly**, **Monthly**, and one-time **Specific date** rules, in server local time). |
-| **Automatic backups kept** | 7 | The newest this many automatic backups per server stay; older ones are deleted. |
+| **Default snapshot engine** | **1. Binary diffs** | Sets the default engine and its recommended schedule: **1. Binary diffs** (`every 3h`, keep `8`), **2. Chunk deduplication** (`every 6h`, keep `4`), or **3. File-level incremental zips** (`every 24h`, keep `1`). |
+| **Schedule timing** | Every 3 hours | Choose fixed intervals (from **5 minutes** up to **2 months / 60 days / 1440 hours**) or **Specific times and dates** (multiple **Daily**, **Weekly**, **Monthly**, and one-time **Specific date** rules, in server local time). |
+| **Automatic backups kept** | 8 | The newest this many automatic backups per server stay; older ones are deleted. |
 
 There is no global toggle to force full-server backups: every server defaults to **Worlds and dimensions only** until an administrator enables **Entire server** on that specific server.
 
@@ -80,11 +81,11 @@ In **Admin → Backups** (both the quick **Back up now** button on each table ro
 
 Administrators can choose which incremental snapshot engine to use **globally** (**Admin → Backups → Default rule**) and override it **per server** (**Admin → Backups → Manage** or the server's **Backups** tab):
 
-| Option | Engine | How it stores changes |
-| --- | --- | --- |
-| **1. Binary diffs** | `binary-diff` | Stores modified files as compact byte-level `MCDP` binary patches (`<file>.mcdp`) verified with SHA-256 (falls back to storing the file whole when a patch is not smaller). Great for large `.mca` region files where only a few chunks changed. |
-| **2. Chunk deduplication** | `chunk-dedup` | Splits files into variable-size content-defined chunks (Gear rolling hash, ~8 KB average), zlib-compresses each unique chunk once inside a shared `.chunks/` store, and records each snapshot as an independent chunk recipe manifest. Automatically garbage-collects unreferenced chunks on deletion/pruning and deduplicates identical data across snapshots and servers. |
-| **3. File-level incremental zips** *(default)* | `file-zip` | Stores a full `Base` zip once, then `Snapshot` zips containing only files added or modified since the previous snapshot. |
+| Option | Engine | Default schedule | How it stores changes |
+| --- | --- | --- | --- |
+| **1. Binary diffs** *(default)* | `binary-diff` | Every **3 hours**, keep **8** | Stores modified files as compact byte-level `MCDP` binary patches (`<file>.mcdp`) verified with SHA-256 (falls back to storing the file whole when a patch is not smaller). Great for large `.mca` region files where only a few chunks changed. |
+| **2. Chunk deduplication** | `chunk-dedup` | Every **6 hours**, keep **4** | Splits files into variable-size content-defined chunks (Gear rolling hash, ~8 KB average), zlib-compresses each unique chunk once inside a shared `.chunks/` store, and records each snapshot as an independent chunk recipe manifest. Automatically garbage-collects unreferenced chunks on deletion/pruning and deduplicates identical data across snapshots and servers. |
+| **3. File-level incremental zips** | `file-zip` | Every **24 hours**, keep **1** | Stores a full `Base` zip once, then `Snapshot` zips containing only files added or modified since the previous snapshot. |
 
 All three engines are interchangeable at download time: downloading **any** backup always streams a standard complete `.zip` file, and existing backups remain downloadable and prunable when you switch engines globally or per server.
 
@@ -168,7 +169,7 @@ When a server is deleted and its files are deleted too (`DELETE_SERVER_FOLDERS=t
 
 ### One-click differential rollback
 
-Both server owners and administrators can roll a server back directly from any backup using the **Roll back** button (on the server's **Backups** tab or in **Admin → Backups → Manage**):
+All users (server owners and administrators) can roll a server back directly from any backup using the **Roll back** button (on the server's **Backups** tab or in **Admin → Backups → Manage**):
 
 1. A confirmation dialog warns that the server will shut down, lists how many newer incremental backups after that point will be **permanently deleted**, and confirms that the action cannot be undone.
 2. The server container is stopped cleanly before any files are touched.
