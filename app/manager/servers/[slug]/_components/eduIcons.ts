@@ -1,4 +1,4 @@
-/** Local pixel-art Minecraft Education Edition join-code icon assets in /public/edu-icons/. */
+/** Local Minecraft Education Edition join-code icon assets in /public/edu-icons/. */
 const ICON_SLUGS: Record<string, string> = {
     book: 'book',
     balloon: 'balloon',
@@ -28,7 +28,7 @@ const FALLBACK_ICONS: Record<string, string> = {
 
 export function eduIconSrc(name: string): string | null {
     const slug = ICON_SLUGS[name.trim().toLowerCase()];
-    return slug ? `/edu-icons/${slug}.svg` : null;
+    return slug ? `/edu-icons/${slug}.png` : null;
 }
 
 export function eduIcon(name: string): string {
