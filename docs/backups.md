@@ -164,9 +164,24 @@ Even in flat single-folder mode, every backup file is prefixed with its server I
 
 When a server is deleted and its files are deleted too (`DELETE_SERVER_FOLDERS=true`, or the server was imported), its backups are deleted with it. If folders are only renamed with a `DELETED_` prefix, the backups stay.
 
-## Restoring
+## Restoring and rolling back
 
-Restoring is manual: download the backup and unzip it. A world can be put back with the **World** tab (see [Worlds](/docs/worlds)); other files can be uploaded in the **Files** tab when uploads are on for the server.
+### One-click differential rollback
+
+Both server owners and administrators can roll a server back directly from any backup using the **Roll back** button (on the server's **Backups** tab or in **Admin → Backups → Manage**):
+
+1. A confirmation dialog warns that the server will shut down, lists how many newer incremental backups after that point will be **permanently deleted**, and confirms that the action cannot be undone.
+2. The server container is stopped cleanly before any files are touched.
+3. **Differential restore** compares the live server files against the target backup (using size/`mtimeMs`/SHA-256 for snapshot manifests or CRC32 for standalone full zips):
+   - **Unchanged files are skipped** and never rewritten or deleted.
+   - Only modified or missing files are restored (works across all three engines: **Binary diffs**, **Chunk deduplication**, and **File-level incremental zips**, plus legacy standalone **Full** backups).
+   - Only extra files added after that backup (within the backup's scope—world folders only for `Worlds`, or server files excluding protected/proxy files for `Full server`) are removed.
+4. All newer incremental snapshots after the rollback point are permanently deleted (and unreferenced chunks are garbage-collected for `chunk-dedup`).
+5. The server container is started again automatically.
+
+### Manual restore
+
+You can also restore manually: download the backup and unzip it. A world can be put back with the **World** tab (see [Worlds](/docs/worlds)); other files can be uploaded in the **Files** tab when uploads are on for the server.
 
 ## Turning it off
 
