@@ -789,6 +789,107 @@ async function main() {
     assert.ok(applyBinaryPatch(shiftBase, shiftPatch).equals(shiftTarget), 'unaligned shift patch must reconstruct identically');
     console.log('  ✓ binary-diff rolling hash keeps unaligned shifted patches compact');
 
+    // Regression: deleting middle binary-diff deltas (e.g. oldest auto delta after a manual base)
+    // must handle chained .mcdp patches, patches against files untouched in parent, and empty middle deltas.
+    {
+        const { StreamingZipReader } = await import('../lib/server/backups/zipReader');
+        const { readFileFromChain } = await import('../lib/server/backups/snapshots');
+        const chainDir = path.join(root, 'chain-prune-regression');
+        await fs.mkdir(chainDir, { recursive: true });
+        const regionA0 = crypto.randomBytes(256 * 1024);
+        const regionA1 = Buffer.from(regionA0);
+        regionA1.write('MOD-V1!!', 1000, 'utf8');
+        const regionA2 = Buffer.from(regionA1);
+        regionA2.write('MOD-V2!!', 2000, 'utf8');
+
+        const regionB0 = crypto.randomBytes(256 * 1024);
+        const regionB2 = Buffer.from(regionB0);
+        regionB2.write('B-MOD-V2', 4096, 'utf8');
+
+        const patchA1 = createBinaryPatch(regionA0, regionA1);
+        const patchA2 = createBinaryPatch(regionA1, regionA2);
+        const patchB2 = createBinaryPatch(regionB0, regionB2);
+
+        const baseZip = path.join(chainDir, 'base.zip');
+        const d1Zip = path.join(chainDir, 'd1.zip');
+        const d2Zip = path.join(chainDir, 'd2.zip');
+        const mergedZip = path.join(chainDir, 'merged.zip');
+        const emptyZip = path.join(chainDir, 'empty.zip');
+        const mergedEmptyZip = path.join(chainDir, 'merged-empty.zip');
+
+        const { StreamingZipWriter } = await import('../lib/server/backups/zipReader');
+        const wBase = await StreamingZipWriter.open(baseZip);
+        await wBase.addBuffer('world/region/a.mca', regionA0);
+        await wBase.addBuffer('world/region/b.mca', regionB0);
+        await wBase.finalize();
+
+        const wD1 = await StreamingZipWriter.open(d1Zip);
+        await wD1.addBuffer('world/region/a.mca.mcdp', patchA1);
+        await wD1.finalize();
+
+        const wD2 = await StreamingZipWriter.open(d2Zip);
+        await wD2.addBuffer('world/region/a.mca.mcdp', patchA2);
+        await wD2.addBuffer('world/region/b.mca.mcdp', patchB2);
+        await wD2.finalize();
+
+        const mBase = {
+            entries: {
+                'world/region/a.mca': { size: regionA0.length, mtimeMs: 1, hash: 'a0' },
+                'world/region/b.mca': { size: regionB0.length, mtimeMs: 1, hash: 'b0' },
+            },
+            deleted: [],
+        };
+        const mD1 = {
+            entries: { 'world/region/a.mca': { size: regionA1.length, mtimeMs: 2, hash: 'a1' } },
+            deleted: [],
+            patched: ['world/region/a.mca'],
+        };
+        const mD2 = {
+            entries: {
+                'world/region/a.mca': { size: regionA2.length, mtimeMs: 3, hash: 'a2' },
+                'world/region/b.mca': { size: regionB2.length, mtimeMs: 3, hash: 'b2' },
+            },
+            deleted: [],
+            patched: ['world/region/a.mca', 'world/region/b.mca'],
+        };
+
+        const rBase = await StreamingZipReader.open(baseZip);
+        const rD1 = await StreamingZipReader.open(d1Zip);
+        const mergedRes = await mergeSnapshotZipFiles(
+            { layer: { zipPath: d1Zip, deleted: [], patched: ['world/region/a.mca'], entryCount: 1 }, manifest: mD1, isBase: false },
+            { layer: { zipPath: d2Zip, deleted: [], patched: ['world/region/a.mca', 'world/region/b.mca'], entryCount: 2 }, manifest: mD2 },
+            mergedZip,
+            {
+                resolveParentFile: (rel) => readFileFromChain([rBase, rD1], [{ deleted: [] }, { deleted: [], patched: ['world/region/a.mca'] }], rel),
+                resolveGrandparentFile: (rel) => readFileFromChain([rBase], [{ deleted: [] }], rel),
+            },
+        );
+        const rMerged = await StreamingZipReader.open(mergedZip);
+        const gotA2 = await readFileFromChain([rBase, rMerged], [{ deleted: [] }, { deleted: [], patched: mergedRes.manifest.patched }], 'world/region/a.mca');
+        const gotB2 = await readFileFromChain([rBase, rMerged], [{ deleted: [] }, { deleted: [], patched: mergedRes.manifest.patched }], 'world/region/b.mca');
+        assert.ok(gotA2 && gotA2.equals(regionA2), 'merged chained patch a.mca must match V2');
+        assert.ok(gotB2 && gotB2.equals(regionB2), 'merged untouched-in-parent patch b.mca must match V2');
+        assert.ok(mergedRes.sizeBytes < 4096, `merged delta should stay compact via re-patching, got ${mergedRes.sizeBytes} bytes`);
+
+        // Also cover empty middle delta (entryCount === 0) followed by patched delta
+        const wEmpty = await StreamingZipWriter.open(emptyZip);
+        await wEmpty.finalize();
+        const emptyRes = await mergeSnapshotZipFiles(
+            { layer: { zipPath: emptyZip, deleted: [], entryCount: 0 }, manifest: { entries: {}, deleted: [] }, isBase: false },
+            { layer: { zipPath: d2Zip, deleted: [], patched: ['world/region/a.mca', 'world/region/b.mca'], entryCount: 2 }, manifest: mD2 },
+            mergedEmptyZip,
+            {
+                resolveParentFile: (rel) => readFileFromChain([rBase, rD1], [{ deleted: [] }, { deleted: [], patched: ['world/region/a.mca'] }], rel),
+                resolveGrandparentFile: (rel) => readFileFromChain([rBase], [{ deleted: [] }], rel),
+            },
+        );
+        const rMergedEmpty = await StreamingZipReader.open(mergedEmptyZip);
+        const gotEmptyA2 = await readFileFromChain([rBase, rMergedEmpty], [{ deleted: [] }, { deleted: [], patched: emptyRes.manifest.patched }], 'world/region/a.mca');
+        assert.ok(gotEmptyA2 && gotEmptyA2.equals(regionA2), 'merged empty middle delta must still reconstruct V2');
+        void mBase;
+        console.log('  ✓ middle binary-diff delta merge handles chained patches, untouched parent files, and empty deltas');
+    }
+
     await fs.rm(root, { recursive: true, force: true });
     console.log('backup tests passed');
 }

@@ -7,7 +7,7 @@ import { PassThrough, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import yazl from 'yazl';
-import { applyBinaryPatch } from './binaryDiff';
+import { applyBinaryPatch, createPatchIfSmaller } from './binaryDiff';
 import { StreamingZipReader, StreamingZipWriter } from './zipReader';
 
 export const BINARY_PATCH_SUFFIX = '.mcdp';
@@ -373,14 +373,27 @@ export async function createStitchedZipStream(
     return out;
 }
 
+export interface MergeSnapshotOptions {
+    /** Reconstructs a file's bytes as of `parent` (across `[base, ..., parent]`) when merging two deltas. */
+    resolveParentFile?: (relPath: string) => Promise<Buffer | null>;
+    /** Reconstructs a file's bytes as of `parent`'s parent (`grandparent`) to re-emit a compact binary patch. */
+    resolveGrandparentFile?: (relPath: string) => Promise<Buffer | null>;
+}
+
 /**
  * Merges a parent snapshot zip + manifest with its immediate child snapshot zip + manifest into
  * `outZipPath` using raw-deflate entry copying (no extraction to /tmp, no recompression of untouched files).
+ *
+ * When `parent` is itself a delta (e.g. pruning oldest `auto` deltas after a `manual` base),
+ * `options.resolveParentFile` and `options.resolveGrandparentFile` allow reconstructing chained
+ * `.mcdp` binary patches (or patches against files unmodified in `parent`) losslessly while keeping
+ * the merged delta compact.
  */
 export async function mergeSnapshotZipFiles(
     parent: { layer: SnapshotLayer; manifest: SnapshotManifest; isBase: boolean },
     child: { layer: SnapshotLayer; manifest: SnapshotManifest },
     outZipPath: string,
+    options?: MergeSnapshotOptions,
 ): Promise<{ sizeBytes: number; manifest: SnapshotManifest }> {
     const parentReader = parent.layer.entryCount > 0 ? await StreamingZipReader.open(parent.layer.zipPath) : null;
     const childReader = child.layer.entryCount > 0 ? await StreamingZipReader.open(child.layer.zipPath) : null;
@@ -441,24 +454,39 @@ export async function mergeSnapshotZipFiles(
         }
 
         for (const rel of childPatchedSet) {
-            if (!childReader || !parentReader) {
-                throw new Error(`Cannot apply binary patch for "${rel}": missing reader.`);
+            if (!childReader) {
+                throw new Error(`Cannot apply binary patch for "${rel}": missing child reader.`);
             }
             const patchEntryName = `${rel}${BINARY_PATCH_SUFFIX}`;
             const patchBuf = await childReader.readEntryBuffer(patchEntryName);
             if (!patchBuf) {
                 throw new Error(`Missing binary patch entry "${patchEntryName}".`);
             }
-            const sourceBuf = await parentReader.readEntryBuffer(rel);
-            if (sourceBuf !== null) {
-                const reconstructed = applyBinaryPatch(sourceBuf, patchBuf);
-                await writer.addBuffer(rel, reconstructed);
-            } else if (parentPatchedSet.has(rel)) {
-                // Parent itself held a patch for `rel` (middle delta merge): keep chain? Preserve patch not safe without base -> error loudly
-                throw new Error(`Cannot merge chained binary patches for "${rel}" without base content.`);
-            } else {
-                throw new Error(`Missing source file "${rel}" in parent snapshot for binary patch.`);
+            let sourceBuf = parentReader ? await parentReader.readEntryBuffer(rel) : null;
+            if (sourceBuf === null && options?.resolveParentFile) {
+                sourceBuf = await options.resolveParentFile(rel);
             }
+            if (sourceBuf === null) {
+                throw new Error(
+                    parentPatchedSet.has(rel)
+                        ? `Cannot merge chained binary patches for "${rel}" without base content.`
+                        : `Missing source file "${rel}" in parent snapshot for binary patch.`,
+                );
+            }
+
+            const reconstructed = applyBinaryPatch(sourceBuf, patchBuf);
+            if (!parent.isBase && options?.resolveGrandparentFile) {
+                const grandparentBuf = await options.resolveGrandparentFile(rel);
+                if (grandparentBuf !== null) {
+                    const repatch = createPatchIfSmaller(grandparentBuf, reconstructed);
+                    if (repatch) {
+                        await writer.addBuffer(patchEntryName, repatch);
+                        survivingPatched.push(rel);
+                        continue;
+                    }
+                }
+            }
+            await writer.addBuffer(rel, reconstructed);
         }
 
         const sizeBytes = await writer.finalize();

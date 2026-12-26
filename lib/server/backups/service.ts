@@ -783,6 +783,7 @@ async function mergeAndOverwriteBackup(
     const localTarget = getLocalOverwriteTarget(targetBackup);
     let tempDir: string | null = null;
     let partialPath: string;
+    const ancestorCleanups: Array<() => Promise<void>> = [];
 
     if (localTarget) {
         await assertBackupPathWithinRoot(localTarget.root, localTarget.abs, false);
@@ -791,6 +792,71 @@ async function mergeAndOverwriteBackup(
         tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-out-'));
         partialPath = path.join(tempDir, 'merged.zip');
     }
+
+    // Lazily open ancestor chain [base, ..., grandparent] when merging two deltas that carry binary patches
+    let ancestorReadersPromise: Promise<{
+        ancestorReaders: StreamingZipReader[];
+        ancestorMeta: Array<{ deleted: string[]; patched?: string[] }>;
+        parentChainReader: StreamingZipReader;
+        parentMeta: { deleted: string[]; patched?: string[] };
+    } | null> | null = null;
+
+    const loadAncestors = () => {
+        if (ancestorReadersPromise) return ancestorReadersPromise;
+        ancestorReadersPromise = (async () => {
+            if (parent.snapshotType !== 'delta' || !parent.parentId) return null;
+            const all = await Backup.find({ serverId: parent.serverId });
+            const byId = new Map(all.map(item => [String(item._id), item]));
+            const chainNodes = resolveChain(
+                all.map(item => ({
+                    id: String(item._id),
+                    snapshotType: (item.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+                    parentId: item.parentId ?? null,
+                })),
+                String(parent.parentId),
+            );
+            const ancestorReaders: StreamingZipReader[] = [];
+            const ancestorMeta: Array<{ deleted: string[]; patched?: string[] }> = [];
+            for (const node of chainNodes) {
+                const doc = byId.get(node.id);
+                const manifest = await loadManifest(node.id);
+                if (!doc || !manifest) {
+                    throw new Error(`Ancestor snapshot ${node.id} or its manifest is missing.`);
+                }
+                const mat = await materializeZipPath(doc);
+                if (mat.cleanup) ancestorCleanups.push(mat.cleanup);
+                ancestorReaders.push(await StreamingZipReader.open(mat.zipPath));
+                ancestorMeta.push({ deleted: manifest.deleted, patched: manifest.patched });
+            }
+            const parentChainReader = await StreamingZipReader.open(parentMat.zipPath);
+            const parentMeta = { deleted: parentManifest.deleted, patched: parentManifest.patched };
+            return { ancestorReaders, ancestorMeta, parentChainReader, parentMeta };
+        })();
+        return ancestorReadersPromise;
+    };
+
+    const mergeOptions =
+        parent.snapshotType === 'delta' &&
+        parent.parentId &&
+        childManifest.patched &&
+        childManifest.patched.length > 0
+            ? {
+                resolveParentFile: async (relPath: string) => {
+                    const ctx = await loadAncestors();
+                    if (!ctx) return null;
+                    return readFileFromChain(
+                        [...ctx.ancestorReaders, ctx.parentChainReader],
+                        [...ctx.ancestorMeta, ctx.parentMeta],
+                        relPath,
+                    );
+                },
+                resolveGrandparentFile: async (relPath: string) => {
+                    const ctx = await loadAncestors();
+                    if (!ctx) return null;
+                    return readFileFromChain(ctx.ancestorReaders, ctx.ancestorMeta, relPath);
+                },
+            }
+            : undefined;
 
     try {
         const { sizeBytes, manifest: mergedManifest } = await mergeSnapshotZipFiles(
@@ -814,6 +880,7 @@ async function mergeAndOverwriteBackup(
                 manifest: childManifest,
             },
             partialPath,
+            mergeOptions,
         );
 
         if (localTarget) {
@@ -831,6 +898,7 @@ async function mergeAndOverwriteBackup(
         await fsp.rm(partialPath, { force: true }).catch(() => undefined);
         throw error;
     } finally {
+        for (const fn of ancestorCleanups) await fn().catch(() => undefined);
         if (parentMat.cleanup) await parentMat.cleanup().catch(() => undefined);
         if (childMat.cleanup) await childMat.cleanup().catch(() => undefined);
         if (tempDir) await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
