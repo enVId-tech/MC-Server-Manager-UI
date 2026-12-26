@@ -765,3 +765,102 @@
     color: #fde68a;
   }
 }
+
+.pruneBanner {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.9rem;
+  border-radius: 9px;
+  border: 1px solid rgba($accent-orange, 0.45);
+  background-color: rgba($accent-orange, 0.1);
+
+  &.pruneDone {
+    border-color: rgba($accent-green, 0.45);
+    background-color: rgba($accent-green, 0.1);
+  }
+
+  &.pruneWarning {
+    border-color: rgba($accent-red, 0.45);
+    background-color: rgba($accent-red, 0.1);
+  }
+}
+
+.pruneHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.pruneStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: $text-primary;
+}
+
+.pruneMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  font-size: 0.77rem;
+  color: $text-secondary;
+  font-variant-numeric: tabular-nums;
+}
+
+.pruneBarTrack {
+  height: 9px;
+  border-radius: 999px;
+  background-color: rgba($border-color, 0.45);
+  overflow: hidden;
+}
+
+.pruneBarFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, $accent-orange, #fbbf24);
+  transition: width 0.35s ease;
+
+  &.animated {
+    background-image: linear-gradient(
+      120deg,
+      $accent-orange 0%,
+      #fbbf24 40%,
+      #fde68a 50%,
+      #fbbf24 60%,
+      $accent-orange 100%
+    );
+    background-size: 220% 100%;
+    animation: adminPruneShimmer 1.6s linear infinite;
+  }
+
+  &.indeterminate {
+    width: 40% !important;
+    animation: adminPruneIndeterminate 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes adminPruneShimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -20% 0;
+  }
+}
+
+@keyframes adminPruneIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}

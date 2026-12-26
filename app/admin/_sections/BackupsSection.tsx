@@ -40,6 +40,23 @@ interface RawPolicy {
     schedules?: BackupScheduleRule[];
 }
 
+interface PruneProgress {
+    serverId: string;
+    active: boolean;
+    targetKeep: number;
+    total: number;
+    completed: number;
+    remaining: number;
+    removed: number;
+    failed: number;
+    currentFile: string | null;
+    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    errors: string[];
+    skippedRunning?: boolean;
+    startedAt: string;
+    finishedAt: string | null;
+}
+
 interface BackupsData {
     defaults: {
         enabled: boolean;
@@ -51,9 +68,11 @@ interface BackupsData {
         schedules: BackupScheduleRule[];
     };
     storage?: { customPath: boolean; preserveStructure: boolean; path: string };
+    pruneProgressByServer?: Record<string, PruneProgress>;
     servers: Array<{
         uniqueId: string; serverName: string; owner: string; policy: Policy; rawPolicy: RawPolicy;
         lastBackupAt: string | null; lastBackupError: string | null; running: boolean; count: number; bytes: number;
+        pruneProgress?: PruneProgress | null;
     }>;
 }
 
@@ -143,14 +162,15 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
         });
         const body = await response.json().catch(() => ({}));
         setSaving(false);
-        const pruned = Number(body.pruned ?? 0);
-        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
-        const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
-        const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
+        const started = Number(body.started ?? 0);
+        const totalRemaining = Number(body.totalRemaining ?? 0);
+        const pruneNote = started > 0
+            ? ` Pruning ${totalRemaining} old automatic backup${totalRemaining === 1 ? '' : 's'} across ${started} server${started === 1 ? '' : 's'} in the background.`
+            : '';
         showNotification({
-            type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            type: !response.ok ? 'error' : 'success',
             title: 'Backups',
-            message: response.ok ? `The default rule is saved.${pruneNote}${errNote}` : body.message ?? 'The default rule could not be saved.',
+            message: response.ok ? `The default rule is saved.${pruneNote}` : body.message ?? 'The default rule could not be saved.',
         });
         if (response.ok) onSaved();
     };
@@ -222,17 +242,24 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
     const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [busy, setBusy] = useState<string | null>(null);
     const [backups, setBackups] = useState<BackupItem[] | null>(null);
+    const [pruneProgress, setPruneProgress] = useState<PruneProgress | null>(server.pruneProgress ?? null);
 
     const loadBackups = useCallback(async () => {
         const response = await fetch(`/api/server/backups?uniqueId=${encodeURIComponent(server.uniqueId)}`);
         const body = await response.json().catch(() => ({}));
         setBackups(response.ok ? body.backups : []);
+        if (response.ok) setPruneProgress((body.pruneProgress ?? null) as PruneProgress | null);
     }, [server.uniqueId]);
+
+    const pruneActive = Boolean(pruneProgress?.active);
 
     useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- loads when the panel opens
         void loadBackups();
-    }, [loadBackups]);
+        if (!pruneActive) return;
+        const timer = setInterval(() => void loadBackups(), 1500);
+        return () => clearInterval(timer);
+    }, [loadBackups, pruneActive]);
 
     const url = '/api/server/backups';
     const saveRule = async () => {
@@ -249,16 +276,19 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
             schedules,
         });
         setBusy(null);
-        const pruned = Number(body.pruned ?? 0);
-        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
-        const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
-        const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
+        const progress = (body.pruneProgress ?? null) as PruneProgress | null;
+        const pruneNote = progress?.active
+            ? ` Pruning ${progress.remaining} oldest automatic backup${progress.remaining === 1 ? '' : 's'} in the background.`
+            : '';
         showNotification({
-            type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            type: !ok ? 'error' : 'success',
             title: 'Backups',
-            message: ok ? `The rule of ${server.serverName} is saved.${pruneNote}${errNote}` : body.message ?? 'The rule could not be saved.',
+            message: ok ? `The rule of ${server.serverName} is saved.${pruneNote}` : body.message ?? 'The rule could not be saved.',
         });
-        if (ok) setManualScope(scope);
+        if (ok) {
+            setManualScope(scope);
+            if (progress?.active) setPruneProgress(progress);
+        }
         onChanged();
         await loadBackups();
     };
@@ -341,17 +371,25 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                 setBusy('prune');
                 const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'prune' });
                 setBusy(null);
-                const pruned = Number(body.pruned ?? 0);
-                const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
-                showNotification({
-                    type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
-                    title: 'Backups',
-                    message: !ok
-                        ? body.message ?? 'Could not prune backups.'
-                        : body.skippedRunning
-                            ? 'A backup or rollback is currently running for this server.'
-                            : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'} for ${server.serverName}.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
-                });
+                const progress = (body.pruneProgress ?? null) as PruneProgress | null;
+                if (!ok) {
+                    showNotification({ type: 'error', title: 'Backups', message: body.message ?? 'Could not prune backups.' });
+                } else if (body.skippedRunning) {
+                    showNotification({ type: 'warning', title: 'Backups', message: 'A backup or rollback is currently running for this server.' });
+                } else if (progress?.active) {
+                    setPruneProgress(progress);
+                    showNotification({
+                        type: 'info',
+                        title: 'Backups',
+                        message: `Pruning ${progress.remaining} oldest automatic backup${progress.remaining === 1 ? '' : 's'} for ${server.serverName} in the background.`,
+                    });
+                } else {
+                    showNotification({
+                        type: 'info',
+                        title: 'Backups',
+                        message: `${server.serverName} is already within the limit (${server.policy.keep}).`,
+                    });
+                }
                 onChanged();
                 await loadBackups();
             },
@@ -449,17 +487,57 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                 <h3 style={{ margin: 0 }}>Backups ({backups?.length ?? '…'})</h3>
                 <button
                     type="button"
-                    className={`${styles.btn} ${styles.small} ${excessAuto > 0 ? styles.danger : ''}`}
-                    disabled={busy !== null || server.running || backups === null || excessAuto === 0}
+                    className={`${styles.btn} ${styles.small} ${excessAuto > 0 || pruneActive ? styles.danger : ''}`}
+                    disabled={busy !== null || server.running || pruneActive || backups === null || excessAuto === 0}
                     onClick={pruneServer}
                 >
-                    {busy === 'prune'
-                        ? 'Pruning…'
-                        : excessAuto > 0
-                            ? `Prune ${excessAuto} to limit (${server.policy.keep})`
-                            : `Within limit (${server.policy.keep})`}
+                    {pruneActive
+                        ? `Pruning… (${pruneProgress?.remaining ?? 0} left)`
+                        : busy === 'prune'
+                            ? 'Starting…'
+                            : excessAuto > 0
+                                ? `Prune ${excessAuto} to limit (${server.policy.keep})`
+                                : `Within limit (${server.policy.keep})`}
                 </button>
             </div>
+            {pruneActive && pruneProgress && (
+                <div className={styles.pruneBanner} role="status" aria-live="polite">
+                    <div className={styles.pruneHeader}>
+                        <span className={styles.pruneStatus}>
+                            <span className={styles.spinner} aria-hidden="true" />
+                            {pruneProgress.phase === 'scanning'
+                                ? 'Scanning automatic backups…'
+                                : pruneProgress.phase === 'gc'
+                                    ? 'Cleaning up unused chunks…'
+                                    : `Pruning ${server.serverName} to limit ${pruneProgress.targetKeep}…`}
+                        </span>
+                        <span className={`${styles.badge} ${styles.warn}`}>
+                            {pruneProgress.total > 0 ? `${Math.round((pruneProgress.completed / pruneProgress.total) * 100)}%` : 'Working'}
+                        </span>
+                    </div>
+                    <div
+                        className={styles.pruneBarTrack}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={Math.max(1, pruneProgress.total)}
+                        aria-valuenow={pruneProgress.completed}
+                    >
+                        <span
+                            className={`${styles.pruneBarFill} ${pruneProgress.total > 0 && pruneProgress.phase !== 'scanning' ? styles.animated : styles.indeterminate}`}
+                            style={{ width: pruneProgress.total > 0 ? `${Math.max(pruneProgress.completed > 0 ? 4 : 0, Math.round((pruneProgress.completed / pruneProgress.total) * 100))}%` : undefined }}
+                        />
+                    </div>
+                    <div className={styles.pruneMeta}>
+                        <span>
+                            {pruneProgress.total > 0
+                                ? `${pruneProgress.completed} of ${pruneProgress.total} processed · ${pruneProgress.remaining} remaining`
+                                : 'Preparing deletion queue…'}
+                            {pruneProgress.failed > 0 ? ` · ${pruneProgress.failed} failed` : ''}
+                        </span>
+                        {pruneProgress.currentFile && <code>{pruneProgress.currentFile}</code>}
+                    </div>
+                </div>
+            )}
             {backups?.length === 0 && <p className={styles.mutedText}>No backups yet.</p>}
             {backups && backups.length > 0 && (
                 <div className={styles.tableWrap}>
@@ -520,18 +598,37 @@ export default function BackupsSection() {
     const [runningServerId, setRunningServerId] = useState<string | null>(null);
     const [pruningAll, setPruningAll] = useState(false);
 
+    const activePruneJobs = useMemo(
+        () => Object.values(backups.data?.pruneProgressByServer ?? {}).filter(job => job.active),
+        [backups.data?.pruneProgressByServer],
+    );
+    const aggTotal = activePruneJobs.reduce((sum, job) => sum + job.total, 0);
+    const aggCompleted = activePruneJobs.reduce((sum, job) => sum + job.completed, 0);
+    const aggRemaining = activePruneJobs.reduce((sum, job) => sum + job.remaining, 0);
+    const aggFailed = activePruneJobs.reduce((sum, job) => sum + job.failed, 0);
+    const aggPct = aggTotal > 0 ? Math.max(0, Math.min(100, Math.round((aggCompleted / aggTotal) * 100))) : 0;
+
+    const reloadBackups = backups.reload;
+    useEffect(() => {
+        if (activePruneJobs.length === 0) return;
+        const timer = setInterval(() => void reloadBackups(), 1500);
+        return () => clearInterval(timer);
+    }, [activePruneJobs.length, reloadBackups]);
+
     const pruneAll = async () => {
         setPruningAll(true);
         const { ok, body } = await adminSend('/api/admin/backups', 'POST', { action: 'prune-all' });
         setPruningAll(false);
-        const pruned = Number(body.pruned ?? 0);
-        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+        const started = Number(body.started ?? 0);
+        const totalRemaining = Number(body.totalRemaining ?? 0);
         showNotification({
-            type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            type: !ok ? 'error' : started > 0 ? 'info' : 'success',
             title: 'Backups',
             message: !ok
                 ? body.message ?? 'Could not prune backups.'
-                : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'} across all servers.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
+                : started > 0
+                    ? `Pruning ${totalRemaining} oldest automatic backup${totalRemaining === 1 ? '' : 's'} across ${started} server${started === 1 ? '' : 's'} in the background.`
+                    : 'All servers are already within their automatic backup limits.',
         });
         void backups.reload();
     };
@@ -559,14 +656,46 @@ export default function BackupsSection() {
                     <p>Every server backs up worlds and dimensions by default. Administrators can trigger backups or change rules and full-server scope for any server here or on the server&apos;s own Backups tab.</p>
                 </div>
                 <div className={styles.headerActions}>
-                    <button className={styles.btn} onClick={() => void pruneAll()} disabled={pruningAll || backups.loading}>
-                        {pruningAll ? 'Pruning…' : 'Prune all to limit'}
+                    <button className={styles.btn} onClick={() => void pruneAll()} disabled={pruningAll || activePruneJobs.length > 0 || backups.loading}>
+                        {activePruneJobs.length > 0 ? `Pruning… (${aggRemaining} left)` : pruningAll ? 'Starting…' : 'Prune all to limit'}
                     </button>
                     <button className={styles.btn} onClick={() => void backups.reload()} disabled={backups.loading}>Refresh</button>
                 </div>
             </div>
 
             {backups.error && <div className={`${styles.notice} ${styles.error}`}>{backups.error}</div>}
+            {activePruneJobs.length > 0 && (
+                <div className={styles.pruneBanner} role="status" aria-live="polite">
+                    <div className={styles.pruneHeader}>
+                        <span className={styles.pruneStatus}>
+                            <span className={styles.spinner} aria-hidden="true" />
+                            Pruning old automatic backups on {activePruneJobs.length} server{activePruneJobs.length === 1 ? '' : 's'}…
+                        </span>
+                        <span className={`${styles.badge} ${styles.warn}`}>
+                            {aggTotal > 0 ? `${aggPct}%` : 'Working'}
+                        </span>
+                    </div>
+                    <div
+                        className={styles.pruneBarTrack}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={Math.max(1, aggTotal)}
+                        aria-valuenow={aggCompleted}
+                    >
+                        <span
+                            className={`${styles.pruneBarFill} ${aggTotal > 0 ? styles.animated : styles.indeterminate}`}
+                            style={{ width: aggTotal > 0 ? `${Math.max(aggCompleted > 0 ? 4 : 0, aggPct)}%` : undefined }}
+                        />
+                    </div>
+                    <div className={styles.pruneMeta}>
+                        <span>
+                            {aggCompleted} of {aggTotal} processed · {aggRemaining} remaining to delete
+                            {aggFailed > 0 ? ` · ${aggFailed} failed` : ''}
+                        </span>
+                        <span>Refreshing live…</span>
+                    </div>
+                </div>
+            )}
             {backups.data && (
                 <>
                     {backups.data.storage && (
@@ -592,7 +721,15 @@ export default function BackupsSection() {
                                 <tbody>
                                     {servers.map(server => (
                                         <tr key={server.uniqueId}>
-                                            <td>{server.serverName}{server.lastBackupError && <span className={`${styles.badge} ${styles.bad}`} style={{ marginLeft: '0.4rem' }}>failed</span>}</td>
+                                            <td>
+                                                {server.serverName}
+                                                {server.pruneProgress?.active && (
+                                                    <span className={`${styles.badge} ${styles.warn}`} style={{ marginLeft: '0.4rem' }}>
+                                                        pruning ({server.pruneProgress.remaining} left)
+                                                    </span>
+                                                )}
+                                                {server.lastBackupError && <span className={`${styles.badge} ${styles.bad}`} style={{ marginLeft: '0.4rem' }}>failed</span>}
+                                            </td>
                                             <td>{server.owner}</td>
                                             <td>{ruleText(server.policy)}{server.policy.source === 'custom' && <span className={styles.badge} style={{ marginLeft: '0.4rem' }}>own rule</span>}{server.policy.source === 'off' && <span className={styles.badge} style={{ marginLeft: '0.4rem' }}>server off</span>}</td>
                                             <td><span className={styles.badge}>{server.policy.scope === 'full' ? 'Full server' : 'Worlds only'}</span></td>

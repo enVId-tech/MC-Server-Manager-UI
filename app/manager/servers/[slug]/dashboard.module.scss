@@ -1535,3 +1535,122 @@ $coral-accent: #ef4444;
   min-width: 2.6rem;
   text-align: right;
 }
+
+// ---------------------------------------------------------------------------
+// Backup Prune Progress
+// ---------------------------------------------------------------------------
+.pruneBanner {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.85rem 0.95rem;
+  margin-bottom: 0.85rem;
+  border-radius: 10px;
+  border: 1px solid rgba($amber-accent, 0.42);
+  background: linear-gradient(135deg, rgba($amber-accent, 0.12), rgba($surface-inset, 0.9));
+
+  &.pruneDone {
+    border-color: rgba($emerald-accent, 0.4);
+    background: linear-gradient(135deg, rgba($emerald-accent, 0.1), rgba($surface-inset, 0.9));
+  }
+
+  &.pruneWarning {
+    border-color: rgba($coral-accent, 0.45);
+    background: linear-gradient(135deg, rgba($coral-accent, 0.12), rgba($surface-inset, 0.9));
+  }
+}
+
+.pruneBannerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.pruneStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: $white;
+}
+
+.pruneBannerMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  font-size: 0.77rem;
+  color: $text-secondary;
+  font-variant-numeric: tabular-nums;
+}
+
+.pruneBarTrack {
+  height: 9px;
+  border-radius: 999px;
+  background-color: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+
+.pruneBarFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, $amber-accent, #fbbf24);
+  transition: width 0.35s ease;
+
+  &.animated {
+    background-image: linear-gradient(
+      120deg,
+      $amber-accent 0%,
+      #fbbf24 40%,
+      #fde68a 50%,
+      #fbbf24 60%,
+      $amber-accent 100%
+    );
+    background-size: 220% 100%;
+    animation: pruneShimmer 1.6s linear infinite;
+  }
+
+  &.indeterminate {
+    width: 40% !important;
+    animation: pruneIndeterminate 1.4s ease-in-out infinite;
+  }
+}
+
+.pruneSpinner {
+  display: inline-block;
+  width: 0.9rem;
+  height: 0.9rem;
+  flex-shrink: 0;
+  border: 2px solid rgba($amber-accent, 0.3);
+  border-top-color: #fbbf24;
+  border-radius: 50%;
+  animation: pruneSpin 0.8s linear infinite;
+}
+
+@keyframes pruneSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pruneShimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -20% 0;
+  }
+}
+
+@keyframes pruneIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FaArchive, FaClock, FaDownload, FaHistory, FaPlay, FaSave, FaTrash } from 'react-icons/fa';
 import { useNotifications } from '@/lib/contexts/NotificationContext';
 import BackupScheduleEditor from '@/app/_components/BackupScheduleEditor/BackupScheduleEditor';
@@ -57,9 +57,27 @@ interface RawPolicy {
     schedules?: BackupScheduleRule[];
 }
 
+interface PruneProgress {
+    serverId: string;
+    active: boolean;
+    targetKeep: number;
+    total: number;
+    completed: number;
+    remaining: number;
+    removed: number;
+    failed: number;
+    currentFile: string | null;
+    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    errors: string[];
+    skippedRunning?: boolean;
+    startedAt: string;
+    finishedAt: string | null;
+}
+
 interface BackupsResponse {
     isAdmin?: boolean;
     running: boolean;
+    pruneProgress?: PruneProgress | null;
     policy: {
         enabled: boolean;
         intervalHours: number;
@@ -130,6 +148,8 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const [manualScope, setManualScope] = useState<BackupScope>('worlds');
     const [manualType, setManualType] = useState<BackupRunMode>('incremental');
     const [initializedFor, setInitializedFor] = useState<string | null>(null);
+    const [dismissedPruneKey, setDismissedPruneKey] = useState<string | null>(null);
+    const prevPruneActive = useRef(false);
 
     const load = useCallback(async () => {
         try {
@@ -156,12 +176,28 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         }
     }, [uniqueId, initializedFor]);
 
+    const isPruning = Boolean(data?.pruneProgress?.active);
+
     useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- loads when the tab opens
         void load();
-        const timer = setInterval(() => void load(), 30000);
+        const timer = setInterval(() => void load(), isPruning ? 1500 : 30000);
         return () => clearInterval(timer);
-    }, [load]);
+    }, [load, isPruning]);
+
+    useEffect(() => {
+        const job = data?.pruneProgress;
+        if (prevPruneActive.current && job && !job.active) {
+            showNotification({
+                type: job.failed > 0 ? 'warning' : 'success',
+                title: 'Backups',
+                message: job.total === 0
+                    ? 'Already within the automatic backup limit.'
+                    : `Finished pruning: deleted ${job.removed} of ${job.total} oldest automatic backup${job.total === 1 ? '' : 's'}.${job.failed > 0 ? ` ${job.failed} failed.` : ''}`,
+            });
+        }
+        prevPruneActive.current = Boolean(job?.active);
+    }, [data?.pruneProgress, showNotification]);
 
     const savePolicy = async () => {
         setBusy('policy');
@@ -182,17 +218,21 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 }),
             });
             const body = await response.json().catch(() => ({}));
-            const pruned = Number(body.pruned ?? 0);
-            const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
-            const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
-            const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
+            const progress: PruneProgress | null = body.pruneProgress ?? null;
+            const pruneNote = progress?.active
+                ? ` Pruning ${progress.remaining} oldest automatic backup${progress.remaining === 1 ? '' : 's'} in the background.`
+                : '';
             showNotification({
-                type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+                type: !response.ok ? 'error' : 'success',
                 title: 'Backups',
-                message: response.ok ? `Backup settings saved.${pruneNote}${errNote}` : body.message ?? 'Could not save backup settings.',
+                message: response.ok ? `Backup settings saved.${pruneNote}` : body.message ?? 'Could not save backup settings.',
             });
             if (response.ok) {
                 setManualScope(scope);
+                if (progress?.active) {
+                    setDismissedPruneKey(null);
+                    setData(prev => (prev ? { ...prev, pruneProgress: progress } : prev));
+                }
                 await load();
             }
         } finally {
@@ -322,17 +362,34 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         body: JSON.stringify({ uniqueId, action: 'prune' }),
                     });
                     const body = await response.json().catch(() => ({}));
-                    const pruned = Number(body.pruned ?? 0);
-                    const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
-                    showNotification({
-                        type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
-                        title: 'Backups',
-                        message: !response.ok
-                            ? body.message ?? 'Could not prune backups.'
-                            : body.skippedRunning
-                                ? 'A backup or rollback is currently running. Try again once it finishes.'
-                                : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
-                    });
+                    const progress: PruneProgress | null = body.pruneProgress ?? null;
+                    if (!response.ok) {
+                        showNotification({
+                            type: 'error',
+                            title: 'Backups',
+                            message: body.message ?? 'Could not prune backups.',
+                        });
+                    } else if (body.skippedRunning) {
+                        showNotification({
+                            type: 'warning',
+                            title: 'Backups',
+                            message: 'A backup or rollback is currently running. Try again once it finishes.',
+                        });
+                    } else if (progress?.active) {
+                        setDismissedPruneKey(null);
+                        setData(prev => (prev ? { ...prev, pruneProgress: progress } : prev));
+                        showNotification({
+                            type: 'info',
+                            title: 'Backups',
+                            message: `Pruning ${progress.remaining} oldest automatic backup${progress.remaining === 1 ? '' : 's'} in the background. You can refresh this page without losing progress.`,
+                        });
+                    } else {
+                        showNotification({
+                            type: 'info',
+                            title: 'Backups',
+                            message: `Already within the limit (${data.policy.keep} automatic backups).`,
+                        });
+                    }
                     await load();
                 } finally {
                     setBusy(null);
@@ -349,6 +406,18 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
     const defaults = data.defaults;
     const autoCount = data.backups.filter(item => item.kind === 'auto').length;
     const excessAuto = Math.max(0, autoCount - policy.keep);
+    const pruneProgress = data.pruneProgress ?? null;
+    const pruneActive = Boolean(pruneProgress?.active);
+    const pruneKey = pruneProgress ? `${pruneProgress.startedAt}:${pruneProgress.finishedAt ?? ''}` : null;
+    const showFinishedPrune = Boolean(
+        pruneProgress &&
+        !pruneProgress.active &&
+        pruneProgress.total > 0 &&
+        pruneKey !== dismissedPruneKey,
+    );
+    const prunePct = pruneProgress && pruneProgress.total > 0
+        ? Math.max(0, Math.min(100, Math.round((pruneProgress.completed / pruneProgress.total) * 100)))
+        : 0;
 
     return (
         <div className={`${styles.grid} ${styles.cols2}`}>
@@ -503,8 +572,8 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 </label>
                             </div>
                             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                                <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null || data.running} onClick={() => void runBackupNow()}>
-                                    <FaPlay aria-hidden="true" /> {busy === 'create' || data.running ? 'Backing up…' : 'Back up now'}
+                                <button className={`${styles.btn} ${styles.primary}`} disabled={busy !== null || data.running || pruneActive} onClick={() => void runBackupNow()}>
+                                    <FaPlay aria-hidden="true" /> {busy === 'create' || data.running ? 'Backing up…' : pruneActive ? 'Pruning in progress…' : 'Back up now'}
                                 </button>
                             </div>
                             <p className={styles.muted}>Manual backups run immediately even if automatic backups are turned off for this server. Choosing incremental falls back to a base snapshot when no compatible chain exists yet.</p>
@@ -523,21 +592,91 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                         {isAdmin && (
                             <button
                                 type="button"
-                                className={`${styles.btn} ${styles.small} ${excessAuto > 0 ? styles.danger : ''}`}
-                                disabled={busy !== null || data.running || excessAuto === 0}
+                                className={`${styles.btn} ${styles.small} ${excessAuto > 0 || pruneActive ? styles.danger : ''}`}
+                                disabled={busy !== null || data.running || pruneActive || excessAuto === 0}
                                 onClick={pruneToLimit}
                                 title={`Keep newest ${policy.keep} automatic backups and delete oldest excess backups`}
                             >
-                                <FaTrash aria-hidden="true" />{' '}
-                                {busy === 'prune'
-                                    ? 'Pruning…'
-                                    : excessAuto > 0
-                                        ? `Prune ${excessAuto} to limit (${policy.keep})`
-                                        : `Within limit (${policy.keep})`}
+                                {pruneActive ? <span className={styles.pruneSpinner} aria-hidden="true" /> : <FaTrash aria-hidden="true" />}{' '}
+                                {pruneActive
+                                    ? `Pruning… (${pruneProgress?.remaining ?? 0} left)`
+                                    : busy === 'prune'
+                                        ? 'Starting prune…'
+                                        : excessAuto > 0
+                                            ? `Prune ${excessAuto} to limit (${policy.keep})`
+                                            : `Within limit (${policy.keep})`}
                             </button>
                         )}
                     </div>
                 </div>
+                {pruneActive && pruneProgress && (
+                    <div className={styles.pruneBanner} role="status" aria-live="polite">
+                        <div className={styles.pruneBannerHeader}>
+                            <span className={styles.pruneStatus}>
+                                <span className={styles.pruneSpinner} aria-hidden="true" />
+                                {pruneProgress.phase === 'scanning'
+                                    ? 'Scanning automatic backups…'
+                                    : pruneProgress.phase === 'gc'
+                                        ? 'Cleaning up unused backup chunks…'
+                                        : `Pruning old automatic backups (limit ${pruneProgress.targetKeep})…`}
+                            </span>
+                            <span className={`${styles.badge} ${styles.warn}`}>
+                                {pruneProgress.total > 0 ? `${prunePct}%` : 'Working'}
+                            </span>
+                        </div>
+                        <div
+                            className={styles.pruneBarTrack}
+                            role="progressbar"
+                            aria-label="Backup pruning progress"
+                            aria-valuemin={0}
+                            aria-valuemax={Math.max(1, pruneProgress.total)}
+                            aria-valuenow={pruneProgress.completed}
+                        >
+                            <span
+                                className={`${styles.pruneBarFill} ${pruneProgress.total > 0 && pruneProgress.phase !== 'scanning' ? styles.animated : styles.indeterminate}`}
+                                style={{ width: pruneProgress.total > 0 ? `${Math.max(pruneProgress.completed > 0 ? 4 : 0, prunePct)}%` : undefined }}
+                            />
+                        </div>
+                        <div className={styles.pruneBannerMeta}>
+                            <span>
+                                {pruneProgress.total > 0
+                                    ? `${pruneProgress.completed} of ${pruneProgress.total} processed · ${pruneProgress.remaining} remaining to delete`
+                                    : 'Preparing deletion queue…'}
+                                {pruneProgress.failed > 0 ? ` · ${pruneProgress.failed} failed` : ''}
+                            </span>
+                            {pruneProgress.currentFile && (
+                                <span className={styles.mono} style={{ fontSize: '0.72rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>
+                                    Current: {pruneProgress.currentFile}
+                                </span>
+                            )}
+                        </div>
+                    </div>
+                )}
+                {showFinishedPrune && pruneProgress && (
+                    <div
+                        className={`${styles.pruneBanner} ${pruneProgress.failed > 0 ? styles.pruneWarning : styles.pruneDone}`}
+                        role="status"
+                    >
+                        <div className={styles.pruneBannerHeader}>
+                            <span className={styles.pruneStatus}>
+                                Deleted {pruneProgress.removed} of {pruneProgress.total} oldest automatic backup{pruneProgress.total === 1 ? '' : 's'}
+                                {pruneProgress.failed > 0 ? ` (${pruneProgress.failed} failed)` : ''}.
+                            </span>
+                            <button
+                                type="button"
+                                className={`${styles.btn} ${styles.small}`}
+                                onClick={() => setDismissedPruneKey(pruneKey)}
+                            >
+                                Dismiss
+                            </button>
+                        </div>
+                        {pruneProgress.errors.length > 0 && (
+                            <div className={styles.pruneBannerMeta}>
+                                <span>First error: {pruneProgress.errors[0]}</span>
+                            </div>
+                        )}
+                    </div>
+                )}
                 {data.backups.length === 0 && <div className={styles.empty}>No backups yet.</div>}
                 {data.backups.map(item => (
                     <div key={item.id} className={styles.addressRow} style={{ padding: '0.6rem 0.75rem', gap: '0.75rem', alignItems: 'center' }}>
@@ -577,7 +716,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                             <button
                                 className={`${styles.btn} ${styles.small}`}
                                 style={{ whiteSpace: 'nowrap', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
-                                disabled={busy !== null || data.running}
+                                disabled={busy !== null || data.running || pruneActive}
                                 onClick={() => rollbackTo(item)}
                                 aria-label={`Roll back server to backup from ${new Date(item.createdAt).toLocaleString()}`}
                             >
@@ -587,7 +726,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 <button
                                     className={`${styles.btn} ${styles.small} ${styles.danger}`}
                                     style={{ whiteSpace: 'nowrap' }}
-                                    disabled={busy !== null}
+                                    disabled={busy !== null || pruneActive}
                                     onClick={() => deleteItem(item)}
                                     aria-label={`Delete backup from ${new Date(item.createdAt).toLocaleString()}`}
                                 >
