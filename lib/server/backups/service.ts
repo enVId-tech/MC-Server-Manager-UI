@@ -60,7 +60,79 @@ const RETRY_HOURS = 1;
 const PER_RUN = 2;
 
 const running = new Set<string>();
-const pruning = new Set<string>();
+
+export interface PruneProgress {
+    serverId: string;
+    active: boolean;
+    targetKeep: number;
+    total: number;
+    completed: number;
+    remaining: number;
+    removed: number;
+    failed: number;
+    currentFile: string | null;
+    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    errors: string[];
+    skippedRunning?: boolean;
+    startedAt: string;
+    finishedAt: string | null;
+}
+
+interface BackupRuntimeState {
+    pruning: Set<string>;
+    pruneJobs: Map<string, PruneProgress>;
+}
+
+const RUNTIME_KEY = '__mcBackupPruneRuntime';
+const COMPLETED_PRUNE_TTL_MS = 2 * 60 * 1000;
+
+function getRuntime(): BackupRuntimeState {
+    const g = globalThis as unknown as Record<string, BackupRuntimeState | undefined>;
+    if (!g[RUNTIME_KEY]) {
+        g[RUNTIME_KEY] = {
+            pruning: new Set<string>(),
+            pruneJobs: new Map<string, PruneProgress>(),
+        };
+    }
+    return g[RUNTIME_KEY];
+}
+
+const pruning = getRuntime().pruning;
+const pruneJobs = getRuntime().pruneJobs;
+
+function cloneProgress(progress: PruneProgress): PruneProgress {
+    return { ...progress, errors: [...progress.errors] };
+}
+
+function pruneExpiredJobs(now = Date.now()): void {
+    for (const [id, job] of pruneJobs.entries()) {
+        if (job.active || !job.finishedAt) continue;
+        const finishedMs = Date.parse(job.finishedAt);
+        if (Number.isFinite(finishedMs) && now - finishedMs > COMPLETED_PRUNE_TTL_MS) {
+            pruneJobs.delete(id);
+        }
+    }
+}
+
+export function getPruneProgress(serverId: string): PruneProgress | null {
+    pruneExpiredJobs();
+    const job = pruneJobs.get(serverId);
+    return job ? cloneProgress(job) : null;
+}
+
+export function getAllPruneProgress(): Record<string, PruneProgress> {
+    pruneExpiredJobs();
+    const out: Record<string, PruneProgress> = {};
+    for (const [id, job] of pruneJobs.entries()) {
+        out[id] = cloneProgress(job);
+    }
+    return out;
+}
+
+export function computePrunePercent(progress: Pick<PruneProgress, 'total' | 'completed'>): number {
+    if (progress.total <= 0) return 100;
+    return Math.max(0, Math.min(100, Math.round((progress.completed / progress.total) * 100)));
+}
 
 export interface PruneResult {
     removed: number;
@@ -1105,51 +1177,150 @@ export async function deleteAllBackups(serverId: string): Promise<number> {
  * - Manual backups are never pruned.
  * - Batches `chunk-dedup` deletions so chunk GC runs once per location instead of once per backup.
  * - Isolates per-backup errors so one corrupted/missing old backup cannot block pruning the rest.
+ * - Tracks live progress in `globalThis` so page refreshes continue showing remaining count and status.
  */
-export async function pruneBackupsDetailed(serverId: string, keep: number): Promise<PruneResult> {
+export async function pruneBackupsDetailed(
+    serverId: string,
+    keep: number,
+    onProgress?: (progress: PruneProgress) => void,
+    initialTotal = 0,
+): Promise<PruneResult> {
     await dbConnect();
     if (running.has(serverId) || pruning.has(serverId)) {
         return { removed: 0, errors: [], skippedRunning: true };
     }
     pruning.add(serverId);
     let removed = 0;
+    let failed = 0;
+    let completed = 0;
     const errors: string[] = [];
     const touchedChunkLocations = new Set<BackupLocation>();
+    const startedAt = new Date().toISOString();
+
+    const publish = (progress: PruneProgress) => {
+        pruneJobs.set(serverId, progress);
+        onProgress?.(cloneProgress(progress));
+    };
 
     try {
+        publish({
+            serverId,
+            active: true,
+            targetKeep: keep,
+            total: initialTotal,
+            completed: 0,
+            remaining: initialTotal,
+            removed: 0,
+            failed: 0,
+            currentFile: pruneJobs.get(serverId)?.currentFile ?? null,
+            phase: initialTotal > 0 ? 'deleting' : 'scanning',
+            errors: [],
+            startedAt,
+            finishedAt: null,
+        });
+
         const allAuto = await Backup.find({ serverId, kind: 'auto' }).sort({ createdAt: -1, _id: -1 });
         const surplus = selectSurplusAutoBackups(allAuto, keep);
-        if (surplus.length === 0) return { removed: 0, errors: [] };
+        const total = surplus.length;
+        if (total === 0) {
+            publish({
+                serverId,
+                active: false,
+                targetKeep: keep,
+                total: 0,
+                completed: 0,
+                remaining: 0,
+                removed: 0,
+                failed: 0,
+                currentFile: null,
+                phase: 'done',
+                errors: [],
+                startedAt,
+                finishedAt: new Date().toISOString(),
+            });
+            return { removed: 0, errors: [] };
+        }
 
         for (const backup of surplus) {
             const id = String(backup._id);
+            const label = backup.fileName || id;
+            publish({
+                serverId,
+                active: true,
+                targetKeep: keep,
+                total,
+                completed,
+                remaining: Math.max(0, total - completed),
+                removed,
+                failed,
+                currentFile: label,
+                phase: 'deleting',
+                errors: errors.slice(0, 10),
+                startedAt,
+                finishedAt: null,
+            });
             try {
                 if (backup.engine === 'chunk-dedup') {
                     touchedChunkLocations.add(backup.location === 'custom' ? 'custom' : 'storage');
                     await deleteManifest(id).catch(() => undefined);
                     await Backup.deleteOne({ _id: backup._id });
                     removed += 1;
-                    continue;
-                }
-
-                if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+                } else if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
                     const childCount = await Backup.countDocuments({ serverId: backup.serverId, parentId: id });
                     if (childCount === 0) {
                         await deleteBackupFile(backup).catch(() => undefined);
                         await deleteManifest(id).catch(() => undefined);
                         await Backup.deleteOne({ _id: backup._id });
                         removed += 1;
-                        continue;
+                    } else {
+                        await deleteBackup(backup);
+                        removed += 1;
                     }
+                } else {
+                    await deleteBackup(backup);
+                    removed += 1;
                 }
-
-                await deleteBackup(backup);
-                removed += 1;
             } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error);
-                errors.push(`${backup.fileName || id}: ${msg}`);
-                console.warn(`[backups] Failed to prune backup ${backup.fileName || id} for ${serverId}:`, msg);
+                failed += 1;
+                errors.push(`${label}: ${msg}`);
+                console.warn(`[backups] Failed to prune backup ${label} for ${serverId}:`, msg);
+            } finally {
+                completed += 1;
+                publish({
+                    serverId,
+                    active: true,
+                    targetKeep: keep,
+                    total,
+                    completed,
+                    remaining: Math.max(0, total - completed),
+                    removed,
+                    failed,
+                    currentFile: label,
+                    phase: 'deleting',
+                    errors: errors.slice(0, 10),
+                    startedAt,
+                    finishedAt: null,
+                });
             }
+        }
+
+        if (touchedChunkLocations.size > 0) {
+            publish({
+                serverId,
+                active: true,
+                targetKeep: keep,
+                total,
+                completed,
+                remaining: 0,
+                removed,
+                failed,
+                currentFile: null,
+                phase: 'gc',
+                errors: errors.slice(0, 10),
+                startedAt,
+                finishedAt: null,
+            });
         }
 
         for (const location of touchedChunkLocations) {
@@ -1160,10 +1331,128 @@ export async function pruneBackupsDetailed(serverId: string, keep: number): Prom
             });
         }
 
+        publish({
+            serverId,
+            active: false,
+            targetKeep: keep,
+            total,
+            completed,
+            remaining: 0,
+            removed,
+            failed,
+            currentFile: null,
+            phase: 'done',
+            errors: errors.slice(0, 10),
+            startedAt,
+            finishedAt: new Date().toISOString(),
+        });
+
         return { removed, errors };
+    } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        errors.push(msg);
+        publish({
+            serverId,
+            active: false,
+            targetKeep: keep,
+            total: pruneJobs.get(serverId)?.total ?? 0,
+            completed,
+            remaining: Math.max(0, (pruneJobs.get(serverId)?.total ?? completed) - completed),
+            removed,
+            failed: Math.max(failed, 1),
+            currentFile: null,
+            phase: 'done',
+            errors: errors.slice(0, 10),
+            startedAt,
+            finishedAt: new Date().toISOString(),
+        });
+        throw error;
     } finally {
         pruning.delete(serverId);
     }
+}
+
+/**
+ * Starts (or reattaches to) a background backup prune job so HTTP responses return immediately
+ * and clients can poll live progress across page refreshes.
+ */
+export async function startPruneBackupsJob(serverId: string, keep: number): Promise<PruneProgress> {
+    await dbConnect();
+    const existing = pruneJobs.get(serverId);
+    if (existing?.active) {
+        return cloneProgress(existing);
+    }
+    if (running.has(serverId)) {
+        const now = new Date().toISOString();
+        return {
+            serverId,
+            active: false,
+            targetKeep: keep,
+            total: 0,
+            completed: 0,
+            remaining: 0,
+            removed: 0,
+            failed: 0,
+            currentFile: null,
+            phase: 'done',
+            errors: [],
+            skippedRunning: true,
+            startedAt: now,
+            finishedAt: now,
+        };
+    }
+
+    const allAuto = await Backup.find({ serverId, kind: 'auto' }, '_id kind createdAt fileName').sort({ createdAt: -1, _id: -1 });
+    const surplus = selectSurplusAutoBackups(allAuto, keep);
+    const now = new Date().toISOString();
+    if (surplus.length === 0) {
+        const done: PruneProgress = {
+            serverId,
+            active: false,
+            targetKeep: keep,
+            total: 0,
+            completed: 0,
+            remaining: 0,
+            removed: 0,
+            failed: 0,
+            currentFile: null,
+            phase: 'done',
+            errors: [],
+            startedAt: now,
+            finishedAt: now,
+        };
+        pruneJobs.set(serverId, done);
+        return cloneProgress(done);
+    }
+
+    // Re-check after awaiting Backup.find in case another request won the race
+    const afterQuery = pruneJobs.get(serverId);
+    if (afterQuery?.active) {
+        return cloneProgress(afterQuery);
+    }
+
+    const initial: PruneProgress = {
+        serverId,
+        active: true,
+        targetKeep: keep,
+        total: surplus.length,
+        completed: 0,
+        remaining: surplus.length,
+        removed: 0,
+        failed: 0,
+        currentFile: surplus[0].fileName || String(surplus[0]._id),
+        phase: 'deleting',
+        errors: [],
+        startedAt: now,
+        finishedAt: null,
+    };
+    pruneJobs.set(serverId, initial);
+
+    void pruneBackupsDetailed(serverId, keep, undefined, surplus.length).catch(error => {
+        console.error(`[backups] Background prune crashed for ${serverId}:`, error);
+    });
+
+    return cloneProgress(initial);
 }
 
 /** Deletes the oldest automatic backups beyond the number to keep, rolling base snapshots forward safely. Manual backups are never pruned. */

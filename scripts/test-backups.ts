@@ -754,7 +754,11 @@ async function main() {
     }
 
     // Retention selection: 200 automatic backups with keep=48 selects the 152 oldest first and never prunes manual backups
-    const { selectSurplusAutoBackups } = await import('../lib/server/backups/service');
+    const { selectSurplusAutoBackups, computePrunePercent } = await import('../lib/server/backups/service');
+    assert.equal(computePrunePercent({ total: 0, completed: 0 }), 100);
+    assert.equal(computePrunePercent({ total: 151, completed: 0 }), 0);
+    assert.equal(computePrunePercent({ total: 151, completed: 75 }), 50);
+    assert.equal(computePrunePercent({ total: 151, completed: 200 }), 100);
     const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
     const mixed = [
         ...Array.from({ length: 200 }, (_, i) => ({

@@ -5,7 +5,7 @@ import Server from '@/lib/objects/Server';
 import { requireAdmin } from '@/lib/server/auth';
 import { effectivePolicy, getBackupDefaults, setBackupDefaults } from '@/lib/server/backups/settings';
 import { getBackupStorageInfo } from '@/lib/server/backups/paths';
-import { isBackupRunning, pruneBackupsDetailed } from '@/lib/server/backups/service';
+import { getAllPruneProgress, getPruneProgress, isBackupRunning, startPruneBackupsJob } from '@/lib/server/backups/service';
 
 /**
  * GET /api/admin/backups  the default backup rule and, for every server, the rule it follows and its backups
@@ -29,6 +29,7 @@ export async function GET(request: NextRequest) {
         success: true,
         defaults,
         storage: getBackupStorageInfo(),
+        pruneProgressByServer: getAllPruneProgress(),
         servers: servers.map(server => ({
             uniqueId: server.uniqueId,
             serverName: server.serverName,
@@ -46,6 +47,7 @@ export async function GET(request: NextRequest) {
             lastBackupAt: server.lastBackupAt ?? null,
             lastBackupError: server.lastBackupError ?? null,
             running: isBackupRunning(server.uniqueId),
+            pruneProgress: getPruneProgress(server.uniqueId),
             count: byServer.get(server.uniqueId)?.count ?? 0,
             bytes: byServer.get(server.uniqueId)?.bytes ?? 0,
         })),
@@ -70,19 +72,27 @@ export async function PUT(request: NextRequest) {
         return NextResponse.json({ message: error instanceof Error ? error.message : 'Invalid backup defaults.' }, { status: 400 });
     }
     const defaults = await getBackupDefaults();
-    let pruned = 0;
-    const pruneErrors: string[] = [];
+    let started = 0;
+    let totalRemaining = 0;
     if (defaults.enabled) {
         const servers = await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId serverName backupPolicy').lean();
         for (const server of servers) {
             const policy = effectivePolicy(server, defaults);
             if (!policy.enabled) continue;
-            const res = await pruneBackupsDetailed(server.uniqueId, policy.keep);
-            pruned += res.removed;
-            for (const err of res.errors) pruneErrors.push(`${server.serverName}: ${err}`);
+            const job = await startPruneBackupsJob(server.uniqueId, policy.keep);
+            if (job.active) {
+                started += 1;
+                totalRemaining += job.remaining;
+            }
         }
     }
-    return NextResponse.json({ success: true, defaults, pruned, pruneErrors });
+    return NextResponse.json({
+        success: true,
+        defaults,
+        started,
+        totalRemaining,
+        pruneProgressByServer: getAllPruneProgress(),
+    });
 }
 
 export async function POST(request: NextRequest) {
@@ -96,17 +106,29 @@ export async function POST(request: NextRequest) {
     await dbConnect();
     const defaults = await getBackupDefaults();
     const servers = await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId serverName backupPolicy').lean();
-    let pruned = 0;
+    let started = 0;
     let skipped = 0;
-    const pruneErrors: string[] = [];
+    let totalRemaining = 0;
 
     for (const server of servers) {
         const policy = effectivePolicy(server, defaults);
-        const res = await pruneBackupsDetailed(server.uniqueId, policy.keep);
-        pruned += res.removed;
-        if (res.skippedRunning) skipped += 1;
-        for (const err of res.errors) pruneErrors.push(`${server.serverName}: ${err}`);
+        const job = await startPruneBackupsJob(server.uniqueId, policy.keep);
+        if (job.skippedRunning) {
+            skipped += 1;
+        } else if (job.active) {
+            started += 1;
+            totalRemaining += job.remaining;
+        }
     }
 
-    return NextResponse.json({ success: true, pruned, skipped, pruneErrors });
+    return NextResponse.json(
+        {
+            success: true,
+            started,
+            skipped,
+            totalRemaining,
+            pruneProgressByServer: getAllPruneProgress(),
+        },
+        { status: started > 0 ? 202 : 200 },
+    );
 }

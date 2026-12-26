@@ -7,7 +7,7 @@ import verificationService from '@/lib/server/verify';
 import { findSnapshotsAfter } from '@/lib/server/backups/restore';
 import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeEngine, normalizeScope } from '@/lib/server/backups/settings';
-import { createServerBackup, deleteBackup, isBackupRunning, pruneBackupsDetailed, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
+import { createServerBackup, deleteBackup, getPruneProgress, isBackupRunning, startPruneBackupsJob, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
 async function resolve(request: NextRequest, identifier: string | null | undefined) {
@@ -47,6 +47,7 @@ export async function GET(request: NextRequest) {
             success: true,
             isAdmin: user.isAdmin,
             running: isBackupRunning(server.uniqueId),
+            pruneProgress: getPruneProgress(server.uniqueId),
             policy,
             nextBackupAt,
             lastBackupAt: server.lastBackupAt ?? null,
@@ -111,27 +112,33 @@ export async function POST(request: NextRequest) {
             await Server.updateOne({ _id: server._id }, { $set: { backupPolicy: policy } });
             const defaults = await getBackupDefaults();
             const applied = effectivePolicy({ backupPolicy: policy }, defaults);
-            let pruned = 0;
-            let pruneErrors: string[] = [];
-            if (applied.enabled) {
-                const res = await pruneBackupsDetailed(server.uniqueId, applied.keep);
-                pruned = res.removed;
-                pruneErrors = res.errors;
-            }
-            return NextResponse.json({ success: true, policy: applied, rawPolicy: policy, pruned, pruneErrors });
+            const pruneProgress = applied.enabled
+                ? await startPruneBackupsJob(server.uniqueId, applied.keep)
+                : null;
+            return NextResponse.json({
+                success: true,
+                policy: applied,
+                rawPolicy: policy,
+                pruneProgress,
+                pruned: pruneProgress?.removed ?? 0,
+                pruneErrors: pruneProgress?.errors ?? [],
+            });
         }
 
         if (body.action === 'prune') {
             const defaults = await getBackupDefaults();
             const applied = effectivePolicy(server, defaults);
-            const res = await pruneBackupsDetailed(server.uniqueId, applied.keep);
-            return NextResponse.json({
-                success: true,
-                pruned: res.removed,
-                pruneErrors: res.errors,
-                skippedRunning: Boolean(res.skippedRunning),
-                keep: applied.keep,
-            });
+            const pruneProgress = await startPruneBackupsJob(server.uniqueId, applied.keep);
+            return NextResponse.json(
+                {
+                    success: true,
+                    started: pruneProgress.active,
+                    skippedRunning: Boolean(pruneProgress.skippedRunning),
+                    keep: applied.keep,
+                    pruneProgress,
+                },
+                { status: pruneProgress.active ? 202 : 200 },
+            );
         }
 
         if (body.action === 'create') {
