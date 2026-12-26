@@ -277,8 +277,8 @@ export async function materializeLayersToDir(layers: SnapshotLayer[], destDir: s
                 if (!targetPath || !patchPath) {
                     throw new Error(`Invalid binary patch path: ${rel}`);
                 }
-                const sourceData = await fsp.readFile(targetPath);
-                const patchData = await fsp.readFile(patchPath);
+                const sourceData = await fsp.readFile(/*turbopackIgnore: true*/ targetPath);
+                const patchData = await fsp.readFile(/*turbopackIgnore: true*/ patchPath);
                 const reconstructed = applyBinaryPatch(sourceData, patchData);
                 await fsp.writeFile(targetPath, reconstructed);
                 await fsp.rm(patchPath, { force: true }).catch(() => undefined);

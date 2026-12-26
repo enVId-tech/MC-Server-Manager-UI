@@ -106,8 +106,8 @@ export async function storeChunk(location: BackupLocation, hash: string, rawData
     const localRoot = getLocalChunkRoot(location);
 
     if (localRoot) {
-        const shardDir = path.join(localRoot, shard);
-        const filePath = path.join(shardDir, hash);
+        const shardDir = path.join(/*turbopackIgnore: true*/ localRoot, shard);
+        const filePath = path.join(/*turbopackIgnore: true*/ shardDir, hash);
         try {
             await fs.access(filePath);
             return 0; // Already stored (deduplicated)
@@ -150,7 +150,7 @@ export async function readChunk(location: BackupLocation, hash: string): Promise
     const localRoot = getLocalChunkRoot(location);
 
     if (localRoot) {
-        const compressed = await fs.readFile(path.join(localRoot, shard, hash));
+        const compressed = await fs.readFile(path.join(/*turbopackIgnore: true*/ localRoot, shard, hash));
         return inflateSync(compressed);
     }
 
@@ -166,23 +166,23 @@ export async function garbageCollectChunks(location: BackupLocation, referencedH
     if (localRoot) {
         let shards: string[];
         try {
-            shards = await fs.readdir(localRoot);
+            shards = await fs.readdir(/*turbopackIgnore: true*/ localRoot);
         } catch {
             return 0;
         }
         for (const shard of shards) {
             if (!/^[a-f0-9]{2}$/.test(shard)) continue;
-            const shardDir = path.join(localRoot, shard);
+            const shardDir = path.join(/*turbopackIgnore: true*/ localRoot, shard);
             let files: string[];
             try {
-                files = await fs.readdir(shardDir);
+                files = await fs.readdir(/*turbopackIgnore: true*/ shardDir);
             } catch {
                 continue;
             }
             for (const name of files) {
                 if (!/^[a-f0-9]{64}$/.test(name)) continue;
                 if (!referencedHashes.has(name)) {
-                    await fs.rm(path.join(shardDir, name), { force: true }).catch(() => undefined);
+                    await fs.rm(path.join(/*turbopackIgnore: true*/ shardDir, name), { force: true }).catch(() => undefined);
                     removed += 1;
                 }
             }

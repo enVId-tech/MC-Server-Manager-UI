@@ -749,7 +749,7 @@ async function mergeAndOverwriteBackup(
             return { mergedSizeBytes: sizeBytes, mergedManifest };
         }
 
-        const buffer = await fsp.readFile(partialPath);
+        const buffer = await fsp.readFile(/*turbopackIgnore: true*/ partialPath);
         if (buffer.length > MAX_WEBDAV_BYTES) {
             throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
         }

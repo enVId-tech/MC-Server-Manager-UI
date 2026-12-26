@@ -143,9 +143,9 @@ async function removeFileAndEmptyParents(base: string, rel: string): Promise<voi
         const baseAbs = getLocalAbsolute(base);
         if (baseAbs) {
             let dir = path.dirname(localAbs);
-            const resolvedBase = path.resolve(baseAbs);
+            const resolvedBase = path.resolve(/*turbopackIgnore: true*/ baseAbs);
             while (dir !== resolvedBase && dir.startsWith(resolvedBase + path.sep)) {
-                const entries = await fsp.readdir(dir).catch(() => ['non-empty']);
+                const entries = await fsp.readdir(/*turbopackIgnore: true*/ dir).catch(() => ['non-empty']);
                 if (entries.length > 0) break;
                 await fsp.rmdir(dir).catch(() => undefined);
                 dir = path.dirname(dir);
@@ -187,7 +187,7 @@ export async function applyDifferentialRestore(
         let unchanged = false;
         if (localAbs) {
             try {
-                const liveStat = await fsp.stat(localAbs);
+                const liveStat = await fsp.stat(/*turbopackIgnore: true*/ localAbs);
                 if (liveStat.isFile() && liveStat.size === meta.size) {
                     if (
                         liveStat.size >= SMALL_FILE_HASH_BYTES &&
@@ -196,7 +196,7 @@ export async function applyDifferentialRestore(
                     ) {
                         unchanged = true;
                     } else if (meta.hash) {
-                        const liveData = await fsp.readFile(localAbs);
+                        const liveData = await fsp.readFile(/*turbopackIgnore: true*/ localAbs);
                         if (sha256Hex(liveData) === meta.hash) {
                             unchanged = true;
                         }
@@ -268,7 +268,7 @@ export async function applyDifferentialRestoreFromZip(
         let unchanged = false;
         if (localAbs) {
             try {
-                const liveStat = await fsp.stat(localAbs);
+                const liveStat = await fsp.stat(/*turbopackIgnore: true*/ localAbs);
                 if (liveStat.isFile() && liveStat.size === entry.uncompressedSize) {
                     const liveCrc = await computeFileCrc32(localAbs);
                     if ((liveCrc >>> 0) === (entry.crc32 >>> 0)) {

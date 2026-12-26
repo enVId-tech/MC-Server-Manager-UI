@@ -1,4 +1,5 @@
 @use '../../_variables.scss' as *;
+@use 'sass:color';
 
 .section {
   width: 100%;
@@ -8,7 +9,7 @@
   color: $text-primary;
 
   &.alt {
-    background-color: darken($dark-bg, 2%);
+    background-color: color.adjust($dark-bg, $lightness: -2%);
     border-block: 1px solid rgba($border-color, 0.5);
   }
 }
@@ -171,7 +172,7 @@
 // Call to action
 .cta {
   padding: 5rem 1rem;
-  background: linear-gradient(180deg, $dark-bg, darken($accent-blue, 32%));
+  background: linear-gradient(180deg, $dark-bg, color.adjust($accent-blue, $lightness: -32%));
   border-top: 1px solid $border-color;
   text-align: center;
   font-family: $body-font;

@@ -50,7 +50,7 @@ export function directDockerEnabled(): boolean {
     if (Date.now() < unreachableUntil) return false;
     if (mode === 'true' || mode === 'on' || mode === '1') return true;
     const where = target();
-    return where.socketPath ? fs.existsSync(where.socketPath) : true;
+    return where.socketPath ? fs.existsSync(/*turbopackIgnore: true*/ where.socketPath) : true;
 }
 
 function noteUnreachable(error: unknown): void {

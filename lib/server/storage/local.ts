@@ -152,7 +152,7 @@ export class LocalStorage implements ServerStorage {
     private toAbsolute(virtualPath: string): string {
         const normalized = this.normalizeVirtual(virtualPath);
         // A path that already points into one of the extra roots is the real path
-        const direct = path.join(path.sep, ...normalized.split('/').filter(Boolean));
+        const direct = path.join(/*turbopackIgnore: true*/ path.sep, ...normalized.split('/').filter(Boolean));
         if (this.extraRoots.some(extra => isWithin(extra, direct))) {
             return direct;
         }

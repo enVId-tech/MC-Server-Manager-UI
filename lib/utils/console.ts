@@ -147,8 +147,8 @@ function ensureLogDirectory(): void {
     if (!FILE_LOG_CONFIG.enabled) return;
     
     try {
-        if (!fs.existsSync(FILE_LOG_CONFIG.directory)) {
-            fs.mkdirSync(FILE_LOG_CONFIG.directory, { recursive: true });
+        if (!fs.existsSync(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory)) {
+            fs.mkdirSync(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory, { recursive: true });
         }
     } catch {
         // Ignore errors
@@ -180,12 +180,12 @@ function rotateLogsIfNeeded(logFile: string): void {
         fs.renameSync(logFile, rotatedFile);
         
         // Clean up old log files
-        const logFiles = fs.readdirSync(FILE_LOG_CONFIG.directory)
+        const logFiles = fs.readdirSync(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory)
             .filter(f => f.endsWith('.log'))
             .map(f => ({
                 name: f,
-                path: path.join(FILE_LOG_CONFIG.directory, f),
-                mtime: fs.statSync(path.join(FILE_LOG_CONFIG.directory, f)).mtime.getTime()
+                path: path.join(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory, f),
+                mtime: fs.statSync(path.join(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory, f)).mtime.getTime()
             }))
             .sort((a, b) => b.mtime - a.mtime);
         
@@ -269,12 +269,12 @@ export function getLogFilePath(): string {
  */
 export function clearLogFiles(): void {
     try {
-        if (!fs.existsSync(FILE_LOG_CONFIG.directory)) return;
+        if (!fs.existsSync(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory)) return;
         
-        const files = fs.readdirSync(FILE_LOG_CONFIG.directory);
+        const files = fs.readdirSync(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory);
         files.forEach(file => {
             if (file.endsWith('.log')) {
-                fs.unlinkSync(path.join(FILE_LOG_CONFIG.directory, file));
+                fs.unlinkSync(path.join(/*turbopackIgnore: true*/ FILE_LOG_CONFIG.directory, file));
             }
         });
     } catch {
