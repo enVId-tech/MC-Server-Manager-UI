@@ -5,7 +5,7 @@ import Server from '@/lib/objects/Server';
 import { findServerForUser } from '@/lib/server/access';
 import verificationService from '@/lib/server/verify';
 import { findSnapshotsAfter } from '@/lib/server/backups/restore';
-import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
+import { getNextIntervalSlot, getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeEngine, normalizeScope } from '@/lib/server/backups/settings';
 import { createServerBackup, deleteBackup, getPruneProgress, isBackupRunning, startPruneBackupsJob, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
@@ -37,12 +37,11 @@ export async function GET(request: NextRequest) {
         const [defaults, backups] = await Promise.all([getBackupDefaults(), Backup.find({ serverId: server.uniqueId }).sort({ createdAt: -1 })]);
         const chainRecords = toSnapshotChainRecords(backups);
         const policy = effectivePolicy(server, defaults);
-        const last = server.lastBackupAt ? new Date(server.lastBackupAt).getTime() : null;
         const nextBackupAt = !policy.enabled
             ? null
             : policy.scheduleMode === 'schedules'
                 ? getNextScheduledOccurrence(policy.schedules, new Date())?.toISOString() ?? null
-                : new Date((last ?? Date.now()) + policy.intervalHours * 3_600_000).toISOString();
+                : getNextIntervalSlot(policy.intervalHours, new Date()).toISOString();
         return NextResponse.json({
             success: true,
             isAdmin: user.isAdmin,
@@ -78,6 +77,8 @@ export async function GET(request: NextRequest) {
                 changedFiles: item.changedFiles ?? null,
                 deletedFiles: item.deletedFiles ?? null,
                 newerCount: findSnapshotsAfter(chainRecords, String(item._id)).length,
+                startedAt: item.startedAt ?? null,
+                finishedAt: item.finishedAt ?? item.createdAt,
                 createdAt: item.createdAt,
             })),
         });
@@ -178,6 +179,8 @@ export async function POST(request: NextRequest) {
                     fileCount: backup.fileCount ?? null,
                     changedFiles: backup.changedFiles ?? null,
                     deletedFiles: backup.deletedFiles ?? null,
+                    startedAt: backup.startedAt ?? null,
+                    finishedAt: backup.finishedAt ?? backup.createdAt,
                     createdAt: backup.createdAt,
                 },
             });

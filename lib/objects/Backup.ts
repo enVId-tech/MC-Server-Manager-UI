@@ -40,6 +40,10 @@ export interface IBackup extends pkg.Document {
     changedFiles?: number;
     /** Number of files deleted relative to the parent snapshot */
     deletedFiles?: number;
+    /** When the backup began (wall-clock start time) */
+    startedAt?: Date;
+    /** When the backup finished writing and recording */
+    finishedAt?: Date;
     createdAt: Date;
 }
 
@@ -60,6 +64,8 @@ const BackupSchema = new pkg.Schema({
     fileCount: { type: Number, required: false },
     changedFiles: { type: Number, required: false },
     deletedFiles: { type: Number, required: false },
+    startedAt: { type: Date, required: false },
+    finishedAt: { type: Date, required: false },
 }, { timestamps: { createdAt: true, updatedAt: false } });
 
 const Backup = pkg.models.backup || pkg.model<IBackup>('backup', BackupSchema);

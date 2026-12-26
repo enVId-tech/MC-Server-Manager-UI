@@ -49,7 +49,7 @@ import {
     type SnapshotManifest,
 } from './snapshots';
 import { StreamingZipReader } from './zipReader';
-import { getLatestScheduledOccurrence } from './schedule';
+import { getLatestIntervalSlot, getLatestScheduledOccurrence } from './schedule';
 import { effectivePolicy, getBackupDefaults, type BackupEngine } from './settings';
 
 /** Most that is held in memory when the storage is WebDAV, which cannot be written as a stream */
@@ -566,6 +566,7 @@ export async function createServerBackup(
                 await resume();
             }
 
+            const finished = new Date();
             const record = await Backup.create({
                 serverId: server.uniqueId,
                 serverName: server.serverName,
@@ -579,8 +580,10 @@ export async function createServerBackup(
                 path: target.path,
                 location: target.location,
                 sizeBytes,
+                startedAt: started,
+                finishedAt: finished,
             });
-            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
+            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: finished, lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
             return record;
         }
 
@@ -603,6 +606,7 @@ export async function createServerBackup(
             }
 
             const snapshotType = parentEntries ? 'delta' : 'base';
+            const finished = new Date();
             const record = await Backup.create({
                 serverId: server.uniqueId,
                 serverName: server.serverName,
@@ -620,6 +624,8 @@ export async function createServerBackup(
                 fileCount: result.fileCount,
                 changedFiles: result.changedFiles,
                 deletedFiles: result.deletedFiles,
+                startedAt: started,
+                finishedAt: finished,
             });
 
             try {
@@ -629,7 +635,7 @@ export async function createServerBackup(
                 throw error;
             }
 
-            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
+            await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: finished, lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
             return record;
         }
 
@@ -702,6 +708,7 @@ export async function createServerBackup(
         const changedFiles = Object.keys(manifest.entries).length;
         const deletedFiles = manifest.deleted.length;
 
+        const finished = new Date();
         const record = await Backup.create({
             serverId: server.uniqueId,
             serverName: server.serverName,
@@ -719,6 +726,8 @@ export async function createServerBackup(
             fileCount,
             changedFiles,
             deletedFiles,
+            startedAt: started,
+            finishedAt: finished,
         });
 
         try {
@@ -729,7 +738,7 @@ export async function createServerBackup(
             throw error;
         }
 
-        await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: new Date(), lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
+        await Server.updateOne({ _id: server._id }, { $set: { lastBackupAt: finished, lastBackupAttemptAt: started }, $unset: { lastBackupError: '' } });
         return record;
     } catch (error) {
         const message = error instanceof Error ? error.message : 'The backup failed.';
@@ -1536,25 +1545,38 @@ export async function pruneBackups(serverId: string, keep: number): Promise<numb
     return result.removed;
 }
 
-/** Servers whose automatic backup is due, the longest overdue first */
+/** Servers whose automatic backup is due, snapped to wall-clock interval/schedule boundaries */
 export async function findDueServers(now = Date.now()): Promise<IServer[]> {
     const defaults = await getBackupDefaults();
     const servers = await Server.find({ kind: { $ne: 'proxy' }, lastDeploymentStatus: { $ne: 'running' } });
+    const latestAutoByServer = new Map<string, number>();
+    if (servers.length > 0) {
+        const autoRows = await Backup.aggregate<{ _id: string; startedAt?: Date; createdAt?: Date }>([
+            { $match: { kind: 'auto', serverId: { $in: servers.map(s => s.uniqueId) } } },
+            { $sort: { startedAt: -1, createdAt: -1 } },
+            { $group: { _id: '$serverId', startedAt: { $first: '$startedAt' }, createdAt: { $first: '$createdAt' } } },
+        ]);
+        for (const row of autoRows) {
+            const ts = row.startedAt ?? row.createdAt;
+            if (ts) latestAutoByServer.set(row._id, new Date(ts).getTime());
+        }
+    }
+
     return servers
         .map(server => {
             const policy = effectivePolicy(server, defaults);
             if (!policy.enabled) return { server, due: false, overdue: 0 };
 
             const failed = Boolean(server.lastBackupError);
-            const lastSuccess = server.lastBackupAt?.getTime() ?? 0;
-            const reference = (failed ? server.lastBackupAttemptAt : server.lastBackupAt)?.getTime() ?? 0;
+            const lastSuccess = latestAutoByServer.get(server.uniqueId) ?? server.lastBackupAt?.getTime() ?? 0;
+            const lastAttempt = server.lastBackupAttemptAt?.getTime() ?? 0;
 
             if (policy.scheduleMode === 'schedules' && policy.schedules.length > 0) {
                 const latest = getLatestScheduledOccurrence(policy.schedules, new Date(now));
                 if (!latest) return { server, due: false, overdue: 0 };
                 const latestMs = latest.getTime();
                 const due = failed
-                    ? latestMs > lastSuccess && now - reference >= RETRY_HOURS * 3_600_000
+                    ? latestMs > lastSuccess && now - lastAttempt >= RETRY_HOURS * 3_600_000
                     : latestMs > lastSuccess;
                 return { server, due, overdue: due ? now - latestMs : 0 };
             }
@@ -1563,8 +1585,13 @@ export async function findDueServers(now = Date.now()): Promise<IServer[]> {
                 return { server, due: false, overdue: 0 };
             }
 
-            const wait = (failed ? Math.min(policy.intervalHours, RETRY_HOURS) : policy.intervalHours) * 3_600_000;
-            return { server, due: now - reference >= wait, overdue: now - reference };
+            // Wall-clock slot alignment so 30-min backups fire at :00:00 and :30:00 regardless of duration
+            const latestSlotMs = getLatestIntervalSlot(policy.intervalHours, new Date(now)).getTime();
+            const retryWaitMs = Math.min(policy.intervalHours, RETRY_HOURS) * 3_600_000;
+            const due = failed
+                ? latestSlotMs > lastSuccess && now - lastAttempt >= retryWaitMs
+                : latestSlotMs > lastSuccess;
+            return { server, due, overdue: due ? now - latestSlotMs : 0 };
         })
         .filter(item => item.due)
         .sort((a, b) => b.overdue - a.overdue)
