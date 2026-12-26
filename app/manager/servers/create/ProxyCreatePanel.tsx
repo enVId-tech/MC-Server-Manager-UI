@@ -60,7 +60,7 @@ export default function ProxyCreatePanel() {
             const body = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(body.message ?? 'The proxy could not be created.');
             showNotification({ type: 'success', title: 'Proxy created', message: `${form.name} is starting. Servers are connected to it automatically.` });
-            router.push('/admin#proxies');
+            router.push('/admin/proxies');
         } catch (error) {
             showNotification({ type: 'error', title: 'Proxy not created', message: error instanceof Error ? error.message : 'The proxy could not be created.' });
         } finally {
