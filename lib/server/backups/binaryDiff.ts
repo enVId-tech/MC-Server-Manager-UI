@@ -18,8 +18,16 @@ const HEADER_SIZE = 4 + 1 + 8 + 8 + 32;
 const OP_COPY = 0x01;
 const OP_INSERT = 0x02;
 
-/** Block size for indexing the source file (1 KB catches sub-sector edits inside 4 KB Minecraft .mca regions). */
-const INDEX_BLOCK = 1024;
+/** Block size for indexing the source file (512 B catches sub-sector edits and unaligned shifts). */
+const INDEX_BLOCK = 512;
+/** Polynomial rolling hash base (exact mod 2^32 via Math.imul). */
+const ROLL_BASE = 131;
+/** ROLL_BASE^(INDEX_BLOCK - 1) mod 2^32 for removing the outgoing byte from the rolling window. */
+const ROLL_POW = (() => {
+    let p = 1;
+    for (let i = 1; i < INDEX_BLOCK; i += 1) p = Math.imul(p, ROLL_BASE);
+    return p >>> 0;
+})();
 /** Shorter runs than this are cheaper to keep inline inside OP_INSERT. */
 const MIN_COPY_MATCH = 32;
 /** Cap per-hash bucket size so sparse/zero-filled Minecraft region files stay O(n). */
@@ -29,21 +37,24 @@ function sha256(buf: Buffer): Buffer {
     return crypto.createHash('sha256').update(buf).digest();
 }
 
-function fnv1aBlock(buf: Buffer, offset: number, len: number): number {
-    let hash = 0x811c9dc5;
+function hashWindow(buf: Buffer, offset: number, len: number): number {
+    let hash = 0;
     const end = offset + len;
     for (let i = offset; i < end; i += 1) {
-        hash ^= buf[i];
-        hash = Math.imul(hash, 0x01000193);
+        hash = (Math.imul(hash, ROLL_BASE) + buf[i]) >>> 0;
     }
-    return hash >>> 0;
+    return hash;
+}
+
+function rollHash(hash: number, outByte: number, inByte: number): number {
+    return (Math.imul((hash - Math.imul(outByte, ROLL_POW)) | 0, ROLL_BASE) + inByte) >>> 0;
 }
 
 function indexSource(source: Buffer): Map<number, number[]> {
     const map = new Map<number, number[]>();
     const limit = source.length - INDEX_BLOCK;
     for (let pos = 0; pos <= limit; pos += INDEX_BLOCK) {
-        const key = fnv1aBlock(source, pos, INDEX_BLOCK);
+        const key = hashWindow(source, pos, INDEX_BLOCK);
         let bucket = map.get(key);
         if (!bucket) {
             bucket = [pos];
@@ -139,7 +150,8 @@ export function createBinaryPatch(source: Buffer, target: Buffer): Buffer {
     };
 
     let t = 0;
-    let consecutiveMisses = 0;
+    let rollingPos = -1;
+    let rollingVal = 0;
 
     while (t < target.length) {
         // Fast check: same-offset continuation (handles unchanged prefixes/suffixes of Minecraft .mca files directly)
@@ -148,19 +160,26 @@ export function createBinaryPatch(source: Buffer, target: Buffer): Buffer {
             if (directLen >= MIN_COPY_MATCH) {
                 pushCopy(t, directLen);
                 t += directLen;
-                consecutiveMisses = 0;
+                rollingPos = -1;
                 continue;
             }
         }
 
-        // Indexed block lookup for shifted matches
+        // True rolling-hash lookup catches shifted matches at ANY byte alignment (including unaligned shifts)
         let bestOffset = -1;
         let bestLen = 0;
         if (index && t + INDEX_BLOCK <= target.length) {
-            const key = fnv1aBlock(target, t, INDEX_BLOCK);
-            const bucket = index.get(key);
+            if (rollingPos >= 0 && rollingPos === t - 1) {
+                rollingVal = rollHash(rollingVal, target[t - 1], target[t + INDEX_BLOCK - 1]);
+            } else {
+                rollingVal = hashWindow(target, t, INDEX_BLOCK);
+            }
+            rollingPos = t;
+
+            const bucket = index.get(rollingVal);
             if (bucket) {
                 for (const candidate of bucket) {
+                    if (source[candidate] !== target[t]) continue;
                     const matchLen = extendMatch(source, candidate, target, t);
                     if (matchLen > bestLen) {
                         bestLen = matchLen;
@@ -171,17 +190,30 @@ export function createBinaryPatch(source: Buffer, target: Buffer): Buffer {
         }
 
         if (bestLen >= MIN_COPY_MATCH && bestOffset >= 0) {
+            // Pull match start backwards into pending literal bytes so shifted regions copy from the exact boundary
+            let back = 0;
+            while (
+                back < pendingInsertLen &&
+                bestOffset - 1 - back >= 0 &&
+                source[bestOffset - 1 - back] === target[t - 1 - back]
+            ) {
+                back += 1;
+            }
+            if (back > 0) {
+                pendingInsertLen -= back;
+                if (pendingInsertLen === 0) pendingInsertStart = -1;
+                bestOffset -= back;
+                bestLen += back;
+                t -= back;
+            }
             pushCopy(bestOffset, bestLen);
             t += bestLen;
-            consecutiveMisses = 0;
+            rollingPos = -1;
             continue;
         }
 
-        // Speed up over completely new/unmatched regions
-        const step = consecutiveMisses >= 256 ? Math.min(64, target.length - t) : 1;
-        pushLiteral(t, step);
-        t += step;
-        consecutiveMisses += step;
+        pushLiteral(t, 1);
+        t += 1;
     }
 
     flushInsert();

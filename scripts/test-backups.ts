@@ -772,6 +772,19 @@ async function main() {
     assert.deepEqual(selectSurplusAutoBackups(mixed.slice(0, 10), 48), []);
     console.log('  ✓ retention surplus selection keeps newest N automatic backups and preserves manual ones');
 
+    // Binary-diff unaligned shift regression: rolling hash must stay compact instead of losing sync after 256 missed bytes
+    const crypto = await import('node:crypto');
+    const shiftBase = crypto.randomBytes(1024 * 1024);
+    const shiftTarget = Buffer.concat([
+        shiftBase.subarray(0, 256 * 1024),
+        crypto.randomBytes(300 + 137),
+        shiftBase.subarray(256 * 1024 + 300),
+    ]);
+    const shiftPatch = createBinaryPatch(shiftBase, shiftTarget);
+    assert.ok(shiftPatch.length < 2048, `expected compact patch for 437B unaligned shift, got ${shiftPatch.length} bytes`);
+    assert.ok(applyBinaryPatch(shiftBase, shiftPatch).equals(shiftTarget), 'unaligned shift patch must reconstruct identically');
+    console.log('  ✓ binary-diff rolling hash keeps unaligned shifted patches compact');
+
     await fs.rm(root, { recursive: true, force: true });
     console.log('backup tests passed');
 }
