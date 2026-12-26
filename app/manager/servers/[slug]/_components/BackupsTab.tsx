@@ -182,10 +182,14 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                 }),
             });
             const body = await response.json().catch(() => ({}));
+            const pruned = Number(body.pruned ?? 0);
+            const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+            const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
+            const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
             showNotification({
-                type: response.ok ? 'success' : 'error',
+                type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
                 title: 'Backups',
-                message: response.ok ? 'Backup settings saved.' : body.message ?? 'Could not save backup settings.',
+                message: response.ok ? `Backup settings saved.${pruneNote}${errNote}` : body.message ?? 'Could not save backup settings.',
             });
             if (response.ok) {
                 setManualScope(scope);

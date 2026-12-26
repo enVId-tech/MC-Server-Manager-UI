@@ -143,7 +143,15 @@ function DefaultsCard({ data, onSaved }: { data: BackupsData['defaults']; onSave
         });
         const body = await response.json().catch(() => ({}));
         setSaving(false);
-        showNotification({ type: response.ok ? 'success' : 'error', title: 'Backups', message: response.ok ? 'The default rule is saved.' : body.message ?? 'The default rule could not be saved.' });
+        const pruned = Number(body.pruned ?? 0);
+        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+        const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
+        const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
+        showNotification({
+            type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            title: 'Backups',
+            message: response.ok ? `The default rule is saved.${pruneNote}${errNote}` : body.message ?? 'The default rule could not be saved.',
+        });
         if (response.ok) onSaved();
     };
 
@@ -241,7 +249,15 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
             schedules,
         });
         setBusy(null);
-        showNotification({ type: ok ? 'success' : 'error', title: 'Backups', message: ok ? `The rule of ${server.serverName} is saved.` : body.message ?? 'The rule could not be saved.' });
+        const pruned = Number(body.pruned ?? 0);
+        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+        const pruneNote = pruned > 0 ? ` Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.` : '';
+        const errNote = pruneErrors.length > 0 ? ` ${pruneErrors.length} old backup${pruneErrors.length === 1 ? '' : 's'} could not be removed (${pruneErrors[0]}).` : '';
+        showNotification({
+            type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            title: 'Backups',
+            message: ok ? `The rule of ${server.serverName} is saved.${pruneNote}${errNote}` : body.message ?? 'The rule could not be saved.',
+        });
         if (ok) setManualScope(scope);
         onChanged();
         await loadBackups();

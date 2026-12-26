@@ -7,7 +7,7 @@ import verificationService from '@/lib/server/verify';
 import { findSnapshotsAfter } from '@/lib/server/backups/restore';
 import { getNextScheduledOccurrence } from '@/lib/server/backups/schedule';
 import { cleanPolicy, effectivePolicy, getBackupDefaults, normalizeEngine, normalizeScope } from '@/lib/server/backups/settings';
-import { createServerBackup, deleteBackup, isBackupRunning, pruneBackups, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
+import { createServerBackup, deleteBackup, isBackupRunning, pruneBackupsDetailed, toSnapshotChainRecords, type BackupRunMode } from '@/lib/server/backups/service';
 import type { IUser } from '@/lib/objects/User';
 
 async function resolve(request: NextRequest, identifier: string | null | undefined) {
@@ -111,8 +111,14 @@ export async function POST(request: NextRequest) {
             await Server.updateOne({ _id: server._id }, { $set: { backupPolicy: policy } });
             const defaults = await getBackupDefaults();
             const applied = effectivePolicy({ backupPolicy: policy }, defaults);
-            if (applied.enabled) await pruneBackups(server.uniqueId, applied.keep);
-            return NextResponse.json({ success: true, policy: applied, rawPolicy: policy });
+            let pruned = 0;
+            let pruneErrors: string[] = [];
+            if (applied.enabled) {
+                const res = await pruneBackupsDetailed(server.uniqueId, applied.keep);
+                pruned = res.removed;
+                pruneErrors = res.errors;
+            }
+            return NextResponse.json({ success: true, policy: applied, rawPolicy: policy, pruned, pruneErrors });
         }
 
         if (body.action === 'create') {

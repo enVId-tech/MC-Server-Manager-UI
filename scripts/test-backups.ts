@@ -753,6 +753,25 @@ async function main() {
         await fs.rm(outsideRoot, { recursive: true, force: true });
     }
 
+    // Retention selection: 200 automatic backups with keep=48 selects the 152 oldest first and never prunes manual backups
+    const { selectSurplusAutoBackups } = await import('../lib/server/backups/service');
+    const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const mixed = [
+        ...Array.from({ length: 200 }, (_, i) => ({
+            _id: `auto-${String(i).padStart(3, '0')}`,
+            kind: 'auto' as const,
+            createdAt: new Date(baseMs + i * 60_000),
+        })),
+        { _id: 'manual-old', kind: 'manual' as const, createdAt: new Date(baseMs - 10_000) },
+    ];
+    const surplus = selectSurplusAutoBackups(mixed, 48);
+    assert.equal(surplus.length, 152);
+    assert.equal(surplus[0]._id, 'auto-000');
+    assert.equal(surplus[surplus.length - 1]._id, 'auto-151');
+    assert.ok(!surplus.some(item => item._id === 'manual-old'));
+    assert.deepEqual(selectSurplusAutoBackups(mixed.slice(0, 10), 48), []);
+    console.log('  ✓ retention surplus selection keeps newest N automatic backups and preserves manual ones');
+
     await fs.rm(root, { recursive: true, force: true });
     console.log('backup tests passed');
 }

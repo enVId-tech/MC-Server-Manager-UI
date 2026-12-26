@@ -5,7 +5,7 @@ import Server from '@/lib/objects/Server';
 import { requireAdmin } from '@/lib/server/auth';
 import { effectivePolicy, getBackupDefaults, setBackupDefaults } from '@/lib/server/backups/settings';
 import { getBackupStorageInfo } from '@/lib/server/backups/paths';
-import { isBackupRunning } from '@/lib/server/backups/service';
+import { isBackupRunning, pruneBackupsDetailed } from '@/lib/server/backups/service';
 
 /**
  * GET /api/admin/backups  the default backup rule and, for every server, the rule it follows and its backups
@@ -69,5 +69,18 @@ export async function PUT(request: NextRequest) {
     } catch (error) {
         return NextResponse.json({ message: error instanceof Error ? error.message : 'Invalid backup defaults.' }, { status: 400 });
     }
-    return NextResponse.json({ success: true, defaults: await getBackupDefaults() });
+    const defaults = await getBackupDefaults();
+    let pruned = 0;
+    const pruneErrors: string[] = [];
+    if (defaults.enabled) {
+        const servers = await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId serverName backupPolicy').lean();
+        for (const server of servers) {
+            const policy = effectivePolicy(server, defaults);
+            if (!policy.enabled) continue;
+            const res = await pruneBackupsDetailed(server.uniqueId, policy.keep);
+            pruned += res.removed;
+            for (const err of res.errors) pruneErrors.push(`${server.serverName}: ${err}`);
+        }
+    }
+    return NextResponse.json({ success: true, defaults, pruned, pruneErrors });
 }

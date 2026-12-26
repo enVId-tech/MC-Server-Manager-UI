@@ -60,6 +60,33 @@ const RETRY_HOURS = 1;
 const PER_RUN = 2;
 
 const running = new Set<string>();
+const pruning = new Set<string>();
+
+export interface PruneResult {
+    removed: number;
+    errors: string[];
+    skippedRunning?: boolean;
+}
+
+/**
+ * Pure helper: selects the oldest automatic (`kind === 'auto'`) backups exceeding `keep`,
+ * ordered oldest-first so rolling chains forward preserves all newer kept backups.
+ * Manual backups are never selected.
+ */
+export function selectSurplusAutoBackups<T extends { _id: unknown; kind: string; createdAt: Date | string }>(
+    backups: T[],
+    keep: number,
+): T[] {
+    const safeKeep = Math.max(0, Math.floor(Number.isFinite(keep) ? keep : 0));
+    const automatic = backups
+        .filter(item => item.kind === 'auto')
+        .sort((a, b) => {
+            const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+            if (diff !== 0) return diff;
+            return String(b._id).localeCompare(String(a._id));
+        });
+    return automatic.slice(safeKeep).reverse();
+}
 
 function stamp(date: Date): string {
     return date.toISOString().replace(/\.\d+Z$/, '').replace('T', '_').replace(/:/g, '-');
@@ -1073,13 +1100,76 @@ export async function deleteAllBackups(serverId: string): Promise<number> {
     return all.length;
 }
 
+/**
+ * Deletes the oldest automatic backups beyond `keep`, rolling base snapshots forward safely.
+ * - Manual backups are never pruned.
+ * - Batches `chunk-dedup` deletions so chunk GC runs once per location instead of once per backup.
+ * - Isolates per-backup errors so one corrupted/missing old backup cannot block pruning the rest.
+ */
+export async function pruneBackupsDetailed(serverId: string, keep: number): Promise<PruneResult> {
+    await dbConnect();
+    if (running.has(serverId) || pruning.has(serverId)) {
+        return { removed: 0, errors: [], skippedRunning: true };
+    }
+    pruning.add(serverId);
+    let removed = 0;
+    const errors: string[] = [];
+    const touchedChunkLocations = new Set<BackupLocation>();
+
+    try {
+        const allAuto = await Backup.find({ serverId, kind: 'auto' }).sort({ createdAt: -1, _id: -1 });
+        const surplus = selectSurplusAutoBackups(allAuto, keep);
+        if (surplus.length === 0) return { removed: 0, errors: [] };
+
+        for (const backup of surplus) {
+            const id = String(backup._id);
+            try {
+                if (backup.engine === 'chunk-dedup') {
+                    touchedChunkLocations.add(backup.location === 'custom' ? 'custom' : 'storage');
+                    await deleteManifest(id).catch(() => undefined);
+                    await Backup.deleteOne({ _id: backup._id });
+                    removed += 1;
+                    continue;
+                }
+
+                if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+                    const childCount = await Backup.countDocuments({ serverId: backup.serverId, parentId: id });
+                    if (childCount === 0) {
+                        await deleteBackupFile(backup).catch(() => undefined);
+                        await deleteManifest(id).catch(() => undefined);
+                        await Backup.deleteOne({ _id: backup._id });
+                        removed += 1;
+                        continue;
+                    }
+                }
+
+                await deleteBackup(backup);
+                removed += 1;
+            } catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                errors.push(`${backup.fileName || id}: ${msg}`);
+                console.warn(`[backups] Failed to prune backup ${backup.fileName || id} for ${serverId}:`, msg);
+            }
+        }
+
+        for (const location of touchedChunkLocations) {
+            await gcChunksForLocation(location).catch(error => {
+                const msg = error instanceof Error ? error.message : String(error);
+                errors.push(`chunk GC (${location}): ${msg}`);
+                console.warn(`[backups] Chunk GC failed after pruning ${serverId} (${location}):`, msg);
+            });
+        }
+
+        return { removed, errors };
+    } finally {
+        pruning.delete(serverId);
+    }
+}
+
 /** Deletes the oldest automatic backups beyond the number to keep, rolling base snapshots forward safely. Manual backups are never pruned. */
 export async function pruneBackups(serverId: string, keep: number): Promise<number> {
-    const automatic = await Backup.find({ serverId, kind: 'auto' }).sort({ createdAt: -1 });
-    // Process oldest surplus snapshots first so the base rolls forward one step at a time
-    const surplus = automatic.slice(keep).reverse();
-    for (const backup of surplus) await deleteBackup(backup);
-    return surplus.length;
+    const result = await pruneBackupsDetailed(serverId, keep);
+    return result.removed;
 }
 
 /** Servers whose automatic backup is due, the longest overdue first */
@@ -1122,18 +1212,32 @@ export async function runScheduledBackups(): Promise<string[]> {
     await dbConnect();
     const defaults = await getBackupDefaults();
     const notes: string[] = [];
+    const backedUpIds = new Set<string>();
     for (const server of (await findDueServers()).slice(0, PER_RUN)) {
         try {
             await createServerBackup(server, 'auto');
-            const removed = await pruneBackups(server.uniqueId, effectivePolicy(server, defaults).keep);
-            notes.push(`${server.serverName}: backed up${removed ? `, ${removed} old removed` : ''}`);
+            backedUpIds.add(server.uniqueId);
+            const prune = await pruneBackupsDetailed(server.uniqueId, effectivePolicy(server, defaults).keep);
+            notes.push(
+                `${server.serverName}: backed up${prune.removed ? `, ${prune.removed} old removed` : ''}${prune.errors.length ? ` (${prune.errors.length} prune error${prune.errors.length === 1 ? '' : 's'})` : ''}`,
+            );
         } catch (error) {
             notes.push(`${server.serverName}: ${error instanceof Error ? error.message : 'failed'}`);
         }
     }
     // Servers whose policy now keeps fewer copies are trimmed too, even when nothing is due
-    for (const server of await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId backupPolicy')) {
-        await pruneBackups(server.uniqueId, effectivePolicy(server, defaults).keep).catch(() => undefined);
+    for (const server of await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId serverName backupPolicy')) {
+        if (backedUpIds.has(server.uniqueId)) continue;
+        try {
+            const prune = await pruneBackupsDetailed(server.uniqueId, effectivePolicy(server, defaults).keep);
+            if (prune.removed > 0 || prune.errors.length > 0) {
+                notes.push(
+                    `${server.serverName}: trimmed ${prune.removed} old backup${prune.removed === 1 ? '' : 's'}${prune.errors.length ? ` (${prune.errors.length} error${prune.errors.length === 1 ? '' : 's'})` : ''}`,
+                );
+            }
+        } catch (error) {
+            notes.push(`${server.serverName}: prune failed (${error instanceof Error ? error.message : 'unknown error'})`);
+        }
     }
     return notes;
 }
