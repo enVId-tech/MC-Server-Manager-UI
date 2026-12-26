@@ -890,6 +890,25 @@ async function main() {
         console.log('  ✓ middle binary-diff delta merge handles chained patches, untouched parent files, and empty deltas');
     }
 
+    // Wall-clock interval slot alignment (e.g. 30-minute backups always hit :00:00 and :30:00)
+    const { getLatestIntervalSlot, getNextIntervalSlot } = await import('../lib/server/backups/schedule');
+    const probeAt = new Date(2026, 11, 26, 0, 34, 18, 0);
+    const latestHalf = getLatestIntervalSlot(0.5, probeAt);
+    const nextHalf = getNextIntervalSlot(0.5, probeAt);
+    assert.equal(latestHalf.getHours(), 0);
+    assert.equal(latestHalf.getMinutes(), 30);
+    assert.equal(latestHalf.getSeconds(), 0);
+    assert.equal(nextHalf.getHours(), 1);
+    assert.equal(nextHalf.getMinutes(), 0);
+    assert.equal(nextHalf.getSeconds(), 0);
+    const exactBoundary = new Date(2026, 11, 26, 23, 30, 0, 0);
+    assert.equal(getLatestIntervalSlot(0.5, exactBoundary).getMinutes(), 30);
+    const nextDay = getNextIntervalSlot(0.5, exactBoundary);
+    assert.equal(nextDay.getDate(), 27);
+    assert.equal(nextDay.getHours(), 0);
+    assert.equal(nextDay.getMinutes(), 0);
+    console.log('  ✓ interval backup slots snap cleanly to wall-clock boundaries');
+
     await fs.rm(root, { recursive: true, force: true });
     console.log('backup tests passed');
 }

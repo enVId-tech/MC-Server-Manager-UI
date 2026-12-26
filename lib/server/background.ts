@@ -43,7 +43,16 @@ export function startBackgroundJobs(): void {
     setInterval(network, 60 * 1000).unref();
     setInterval(shareSweep, 5 * 60 * 1000).unref();
     setInterval(composeSync, 5 * 60 * 1000).unref();
-    setInterval(backups, 60 * 1000).unref();
+    // Align automatic backup checks to the top of every minute (:00.050) so interval slots start on time
+    const scheduleAlignedBackups = () => {
+        const now = Date.now();
+        const delay = 60_000 - (now % 60_000) + 50;
+        setTimeout(() => {
+            backups();
+            scheduleAlignedBackups();
+        }, delay).unref();
+    };
+    scheduleAlignedBackups();
     setInterval(adopt, 10 * 60 * 1000).unref();
     setInterval(update, 60 * 60 * 1000).unref();
     setInterval(addons, 6 * 60 * 60 * 1000).unref();
@@ -53,7 +62,6 @@ export function startBackgroundJobs(): void {
     setTimeout(shareSweep, 90 * 1000).unref();
     setTimeout(composeSync, 60 * 1000).unref();
     setTimeout(update, 2 * 60 * 1000).unref();
-    setTimeout(backups, 3 * 60 * 1000).unref();
     setTimeout(adopt, 45 * 1000).unref();
     setTimeout(addons, 5 * 60 * 1000).unref();
     console.log('Background jobs started: start failure guard (every minute), unfinished proxy setups (every minute), share folder sweep (every 5 minutes), image updates (every hour), existing server detection (every 10 minutes), plugin and mod updates (every 6 hours), automatic backups (checked every minute)');

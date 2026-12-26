@@ -180,3 +180,46 @@ export function summarizeSchedules(rules: BackupScheduleRule[]): string {
     if (rules.length === 1) return formatScheduleRule(rules[0]);
     return `${rules.length} scheduled times (${formatScheduleRule(rules[0])}, …)`;
 }
+
+/** Converts an interval in hours to whole milliseconds (minimum 1 minute). */
+export function getIntervalMs(intervalHours: number): number {
+    const safeHours = Number.isFinite(intervalHours) && intervalHours > 0 ? intervalHours : 1;
+    return Math.max(60_000, Math.round(safeHours * 3_600_000));
+}
+
+/**
+ * Returns the latest wall-clock interval boundary `<= upTo` (aligned to local midnight for intervals
+ * up to 24 hours so e.g. 30-minute backups always hit `:00:00` and `:30:00` without drifting).
+ */
+export function getLatestIntervalSlot(intervalHours: number, upTo: Date): Date {
+    const stepMs = getIntervalMs(intervalHours);
+    if (stepMs <= 86_400_000) {
+        const midnight = new Date(upTo.getFullYear(), upTo.getMonth(), upTo.getDate(), 0, 0, 0, 0).getTime();
+        const elapsed = Math.max(0, upTo.getTime() - midnight);
+        const slotIndex = Math.floor(elapsed / stepMs);
+        return new Date(midnight + slotIndex * stepMs);
+    }
+    const slotIndex = Math.floor(upTo.getTime() / stepMs);
+    return new Date(slotIndex * stepMs);
+}
+
+/**
+ * Returns the next wall-clock interval boundary strictly `> after` (aligned to local midnight for
+ * intervals up to 24 hours so e.g. 30-minute backups show `12:30:00 AM`, `1:00:00 AM`, etc.).
+ */
+export function getNextIntervalSlot(intervalHours: number, after: Date): Date {
+    const stepMs = getIntervalMs(intervalHours);
+    if (stepMs <= 86_400_000) {
+        const midnight = new Date(after.getFullYear(), after.getMonth(), after.getDate(), 0, 0, 0, 0).getTime();
+        const elapsed = Math.max(0, after.getTime() - midnight);
+        const nextIndex = Math.floor(elapsed / stepMs) + 1;
+        const candidate = midnight + nextIndex * stepMs;
+        const nextMidnight = new Date(after.getFullYear(), after.getMonth(), after.getDate() + 1, 0, 0, 0, 0).getTime();
+        if (candidate >= nextMidnight) {
+            return new Date(nextMidnight);
+        }
+        return new Date(candidate);
+    }
+    const nextIndex = Math.floor(after.getTime() / stepMs) + 1;
+    return new Date(nextIndex * stepMs);
+}
