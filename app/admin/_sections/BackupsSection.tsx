@@ -536,6 +536,13 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                         </span>
                         {pruneProgress.currentFile && <code>{pruneProgress.currentFile}</code>}
                     </div>
+                    {pruneProgress.errors.length > 0 && (
+                        <div className={styles.pruneMeta} style={{ color: '#fca5a5' }}>
+                            <code style={{ overflowWrap: 'anywhere' }}>
+                                Latest error: {pruneProgress.errors[pruneProgress.errors.length - 1]}
+                            </code>
+                        </div>
+                    )}
                 </div>
             )}
             {backups?.length === 0 && <p className={styles.mutedText}>No backups yet.</p>}

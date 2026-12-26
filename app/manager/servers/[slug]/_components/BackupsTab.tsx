@@ -650,6 +650,13 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 </span>
                             )}
                         </div>
+                        {pruneProgress.errors.length > 0 && (
+                            <div className={styles.pruneBannerMeta} style={{ color: '#fca5a5' }}>
+                                <span className={styles.mono} style={{ fontSize: '0.72rem', overflowWrap: 'anywhere' }}>
+                                    Latest error: {pruneProgress.errors[pruneProgress.errors.length - 1]}
+                                </span>
+                            </div>
+                        )}
                     </div>
                 )}
                 {showFinishedPrune && pruneProgress && (
