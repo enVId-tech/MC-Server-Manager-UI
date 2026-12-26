@@ -1328,24 +1328,31 @@ export async function pruneBackupsDetailed(
                 finishedAt: null,
             });
             try {
-                if (backup.engine === 'chunk-dedup') {
-                    touchedChunkLocations.add(backup.location === 'custom' ? 'custom' : 'storage');
+                // Re-fetch from DB because prior mergeParentIntoChild calls update the next snapshot's
+                // snapshotType, parentId, and sizeBytes in MongoDB (the initial surplus array goes stale).
+                const current = await Backup.findById(backup._id);
+                if (!current) {
+                    continue;
+                }
+
+                if (current.engine === 'chunk-dedup') {
+                    touchedChunkLocations.add(current.location === 'custom' ? 'custom' : 'storage');
                     await deleteManifest(id).catch(() => undefined);
-                    await Backup.deleteOne({ _id: backup._id });
+                    await Backup.deleteOne({ _id: current._id });
                     removed += 1;
-                } else if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
-                    const childCount = await Backup.countDocuments({ serverId: backup.serverId, parentId: id });
+                } else if (current.snapshotType === 'base' || current.snapshotType === 'delta') {
+                    const childCount = await Backup.countDocuments({ serverId: current.serverId, parentId: id });
                     if (childCount === 0) {
-                        await deleteBackupFile(backup).catch(() => undefined);
+                        await deleteBackupFile(current).catch(() => undefined);
                         await deleteManifest(id).catch(() => undefined);
-                        await Backup.deleteOne({ _id: backup._id });
+                        await Backup.deleteOne({ _id: current._id });
                         removed += 1;
                     } else {
-                        await deleteBackup(backup);
+                        await deleteBackup(current);
                         removed += 1;
                     }
                 } else {
-                    await deleteBackup(backup);
+                    await deleteBackup(current);
                     removed += 1;
                 }
             } catch (error) {
