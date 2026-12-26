@@ -32,7 +32,42 @@ interface BackupItem {
     changedFiles?: number | null;
     deletedFiles?: number | null;
     newerCount?: number;
+    startedAt?: string | null;
+    finishedAt?: string | null;
     createdAt: string;
+}
+
+function formatDuration(startMs: number, endMs: number): string {
+    const sec = Math.max(0, Math.round((endMs - startMs) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (min < 60) return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`;
+    const hr = Math.floor(min / 60);
+    const remMin = min % 60;
+    return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
+function formatBackupWindow(item: Pick<BackupItem, 'startedAt' | 'finishedAt' | 'createdAt'>): { label: string; duration: string | null } {
+    const finishedDate = new Date(item.finishedAt ?? item.createdAt);
+    if (!item.startedAt) {
+        return { label: finishedDate.toLocaleString(), duration: null };
+    }
+    const startedDate = new Date(item.startedAt);
+    if (Number.isNaN(startedDate.getTime()) || Number.isNaN(finishedDate.getTime())) {
+        return { label: finishedDate.toLocaleString(), duration: null };
+    }
+    const sameDay =
+        startedDate.getFullYear() === finishedDate.getFullYear() &&
+        startedDate.getMonth() === finishedDate.getMonth() &&
+        startedDate.getDate() === finishedDate.getDate();
+    const label = sameDay
+        ? `${startedDate.toLocaleDateString()}, ${startedDate.toLocaleTimeString()} → ${finishedDate.toLocaleTimeString()}`
+        : `${startedDate.toLocaleString()} → ${finishedDate.toLocaleString()}`;
+    return {
+        label,
+        duration: formatDuration(startedDate.getTime(), finishedDate.getTime()),
+    };
 }
 
 function engineShortLabel(engine?: BackupEngine): string {
@@ -685,14 +720,21 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                     </div>
                 )}
                 {data.backups.length === 0 && <div className={styles.empty}>No backups yet.</div>}
-                {data.backups.map(item => (
-                    <div key={item.id} className={styles.addressRow} style={{ padding: '0.6rem 0.75rem', gap: '0.75rem', alignItems: 'center' }}>
-                        <div style={{ minWidth: 0, display: 'grid', gap: '0.25rem' }}>
-                            <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.9rem' }}>
-                                <span style={{ fontWeight: 600 }}>{new Date(item.createdAt).toLocaleString()}</span>
-                                <span className={styles.mono} style={{ fontSize: '0.84rem', color: '#cbd5e1' }}>{formatSize(item.sizeBytes)}</span>
+                {data.backups.map(item => {
+                    const window = formatBackupWindow(item);
+                    return (
+                    <div key={item.id} className={styles.addressRow} style={{ padding: '0.6rem 0.75rem', gap: '0.65rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <div style={{ minWidth: '14rem', flex: '1 1 16rem', display: 'grid', gap: '0.25rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.45rem', flexWrap: 'wrap', fontSize: '0.88rem' }}>
+                                <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{window.label}</span>
+                                {window.duration && (
+                                    <span className={styles.muted} style={{ fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' }}>
+                                        ({window.duration})
+                                    </span>
+                                )}
+                                <span className={styles.mono} style={{ fontSize: '0.82rem', color: '#cbd5e1' }}>{formatSize(item.sizeBytes)}</span>
                                 {item.snapshotType === 'delta' && item.totalSizeBytes !== null && item.totalSizeBytes !== undefined && (
-                                    <span className={styles.muted} style={{ fontSize: '0.78rem' }}>
+                                    <span className={styles.muted} style={{ fontSize: '0.76rem' }}>
                                         ({formatSize(item.totalSizeBytes)} full
                                         {item.changedFiles !== null && item.changedFiles !== undefined
                                             ? ` · +${item.changedFiles}${item.deletedFiles ? `/-${item.deletedFiles}` : ''}`
@@ -716,7 +758,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 </span>
                             </div>
                         </div>
-                        <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0, alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', flexShrink: 0, alignItems: 'center' }}>
                             <a className={`${styles.btn} ${styles.small}`} style={{ whiteSpace: 'nowrap' }} href={`/api/server/backups/download?uniqueId=${encodeURIComponent(uniqueId)}&id=${item.id}`} download>
                                 <FaDownload aria-hidden="true" /> Download
                             </a>
@@ -725,7 +767,7 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                 style={{ whiteSpace: 'nowrap', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
                                 disabled={busy !== null || data.running || pruneActive}
                                 onClick={() => rollbackTo(item)}
-                                aria-label={`Roll back server to backup from ${new Date(item.createdAt).toLocaleString()}`}
+                                aria-label={`Roll back server to backup from ${new Date(item.startedAt ?? item.createdAt).toLocaleString()}`}
                             >
                                 <FaHistory aria-hidden="true" /> {busy === `restore-${item.id}` ? 'Rolling back…' : 'Roll back'}
                             </button>
@@ -735,14 +777,15 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                                     style={{ whiteSpace: 'nowrap' }}
                                     disabled={busy !== null || pruneActive}
                                     onClick={() => deleteItem(item)}
-                                    aria-label={`Delete backup from ${new Date(item.createdAt).toLocaleString()}`}
+                                    aria-label={`Delete backup from ${new Date(item.startedAt ?? item.createdAt).toLocaleString()}`}
                                 >
                                     <FaTrash aria-hidden="true" /> Delete
                                 </button>
                             )}
                         </div>
                     </div>
-                ))}
+                    );
+                })}
             </section>
         </div>
     );

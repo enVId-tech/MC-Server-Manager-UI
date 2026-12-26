@@ -90,7 +90,20 @@ interface BackupItem {
     changedFiles?: number | null;
     deletedFiles?: number | null;
     newerCount?: number;
+    startedAt?: string | null;
+    finishedAt?: string | null;
     createdAt: string;
+}
+
+function formatDuration(startMs: number, endMs: number): string {
+    const sec = Math.max(0, Math.round((endMs - startMs) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (min < 60) return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`;
+    const hr = Math.floor(min / 60);
+    const remMin = min % 60;
+    return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
 }
 
 function snapshotLabel(type?: BackupSnapshotType): string {
@@ -553,7 +566,20 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                         <tbody>
                             {backups.map(item => (
                                 <tr key={item.id}>
-                                    <td>{new Date(item.createdAt).toLocaleString()}</td>
+                                    <td>
+                                        {item.startedAt ? (
+                                            <>
+                                                <span style={{ display: 'block', fontVariantNumeric: 'tabular-nums' }}>
+                                                    {new Date(item.startedAt).toLocaleString()}
+                                                </span>
+                                                <span className={styles.hint} style={{ display: 'block', fontVariantNumeric: 'tabular-nums' }}>
+                                                    Finished {new Date(item.finishedAt ?? item.createdAt).toLocaleTimeString()} ({formatDuration(new Date(item.startedAt).getTime(), new Date(item.finishedAt ?? item.createdAt).getTime())})
+                                                </span>
+                                            </>
+                                        ) : (
+                                            new Date(item.createdAt).toLocaleString()
+                                        )}
+                                    </td>
                                     <td>{item.kind === 'auto' ? 'Automatic' : 'By an administrator'}</td>
                                     <td>
                                         <span className={styles.badge}>{snapshotLabel(item.snapshotType)}</span>{' '}
