@@ -909,6 +909,18 @@ async function main() {
     assert.equal(nextDay.getMinutes(), 0);
     console.log('  ✓ interval backup slots snap cleanly to wall-clock boundaries');
 
+    // Prune journal crash-recovery commit-point invariant & abort flag
+    const { decideJournalRecoveryAction, requestPruneAbort, isPruneAbortRequested, resetPruneAbort } = await import('../lib/server/backups/service');
+    assert.equal(decideJournalRecoveryAction(true), 'reverse');
+    assert.equal(decideJournalRecoveryAction(false), 'finalize');
+    resetPruneAbort();
+    assert.equal(isPruneAbortRequested(), false);
+    requestPruneAbort();
+    assert.equal(isPruneAbortRequested(), true);
+    resetPruneAbort();
+    assert.equal(isPruneAbortRequested(), false);
+    console.log('  ✓ prune journal recovery decision and abort signals work safely');
+
     await fs.rm(root, { recursive: true, force: true });
     console.log('backup tests passed');
 }

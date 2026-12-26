@@ -3,13 +3,13 @@ import { runAutoUpdate } from './autoUpdate';
 import { adoptForSoleAdmin } from './existingServers';
 import { runAddonUpdates } from './addons/manager';
 import { finishPendingNetworkSetups } from './network/finishSetup';
-import { runScheduledBackups } from './backups/service';
+import { recoverInterruptedPrunes, requestPruneAbort, runScheduledBackups, waitForActivePrunesToStop } from './backups/service';
 import { sweepDeletedShareFolders } from './shareSweep';
 import { syncServerFromCompose } from './composeSync';
 import Server from '@/lib/objects/Server';
 import dbConnect from '@/lib/db/dbConnect';
 
-const globalState = globalThis as unknown as { __mcsmJobs?: boolean };
+const globalState = globalThis as unknown as { __mcsmJobs?: boolean; __mcsmSignals?: boolean };
 
 /**
  * Jobs that run inside the server process: stopping servers that keep failing to start, and keeping images up to
@@ -18,6 +18,32 @@ const globalState = globalThis as unknown as { __mcsmJobs?: boolean };
 export function startBackgroundJobs(): void {
     if (globalState.__mcsmJobs || process.env.BACKGROUND_JOBS?.trim().toLowerCase() === 'false') return;
     globalState.__mcsmJobs = true;
+
+    // Reverse any backup prunes left unfinished by a prior crash or forced shutdown immediately on startup
+    setTimeout(() => {
+        void recoverInterruptedPrunes()
+            .then(res => {
+                if (res.reversed > 0 || res.finalized > 0 || res.errors.length > 0) {
+                    console.log(`[backups] Crash recovery: ${res.reversed} reversed, ${res.finalized} finalized, ${res.errors.length} error(s)`);
+                }
+            })
+            .catch(error => console.warn('[backups] Startup prune recovery failed:', error instanceof Error ? error.message : error));
+    }, 2000).unref();
+
+    // On graceful shutdown (SIGTERM/SIGINT), signal any active prune to stop and reverse its current merge
+    if (!globalState.__mcsmSignals) {
+        globalState.__mcsmSignals = true;
+        const onShutdown = (signal: NodeJS.Signals) => {
+            requestPruneAbort();
+            void waitForActivePrunesToStop(5000).finally(() => {
+                if (process.listenerCount(signal) === 0) {
+                    process.kill(process.pid, signal);
+                }
+            });
+        };
+        process.once('SIGTERM', () => onShutdown('SIGTERM'));
+        process.once('SIGINT', () => onShutdown('SIGINT'));
+    }
 
     const guard = () => void checkStartFailures().catch(error => console.warn('[start-guard]', error instanceof Error ? error.message : error));
     const update = () => void runAutoUpdate().catch(error => console.warn('[auto-update]', error instanceof Error ? error.message : error));

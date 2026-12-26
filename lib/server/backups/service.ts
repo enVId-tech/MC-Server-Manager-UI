@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import dbConnect from '@/lib/db/dbConnect';
 import Backup, { type IBackup } from '@/lib/objects/Backup';
 import BackupManifest from '@/lib/objects/BackupManifest';
+import BackupPruneJournal, { type IBackupPruneJournal } from '@/lib/objects/BackupPruneJournal';
 import Server, { type IServer } from '@/lib/objects/Server';
 import portainer from '@/lib/server/portainer';
 import serverStorage, { getLocalStorageRoot } from '@/lib/server/storage';
@@ -71,9 +72,10 @@ export interface PruneProgress {
     removed: number;
     failed: number;
     currentFile: string | null;
-    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    phase: 'scanning' | 'deleting' | 'gc' | 'reversing' | 'done';
     errors: string[];
     skippedRunning?: boolean;
+    aborted?: boolean;
     startedAt: string;
     finishedAt: string | null;
 }
@@ -81,6 +83,7 @@ export interface PruneProgress {
 interface BackupRuntimeState {
     pruning: Set<string>;
     pruneJobs: Map<string, PruneProgress>;
+    shutdownRequested: boolean;
 }
 
 const RUNTIME_KEY = '__mcBackupPruneRuntime';
@@ -92,13 +95,56 @@ function getRuntime(): BackupRuntimeState {
         g[RUNTIME_KEY] = {
             pruning: new Set<string>(),
             pruneJobs: new Map<string, PruneProgress>(),
+            shutdownRequested: false,
         };
     }
     return g[RUNTIME_KEY];
 }
 
-const pruning = getRuntime().pruning;
-const pruneJobs = getRuntime().pruneJobs;
+const runtime = getRuntime();
+const pruning = runtime.pruning;
+const pruneJobs = runtime.pruneJobs;
+
+export class PruneAbortedError extends Error {
+    constructor(message = 'Backup prune interrupted and reversed safely.') {
+        super(message);
+        this.name = 'PruneAbortedError';
+    }
+}
+
+/** Signals any active prune jobs to stop and reverse their in-progress merge cleanly. */
+export function requestPruneAbort(): void {
+    runtime.shutdownRequested = true;
+}
+
+/** Returns true if shutdown/interruption has requested active prune jobs to stop and reverse. */
+export function isPruneAbortRequested(): boolean {
+    return runtime.shutdownRequested;
+}
+
+/** Resets the shutdown abort flag (used by tests or after a controlled recovery). */
+export function resetPruneAbort(): void {
+    runtime.shutdownRequested = false;
+}
+
+/** Waits up to `timeoutMs` for any active in-process prune jobs to finish stopping/reversing. */
+export async function waitForActivePrunesToStop(timeoutMs = 5000): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (pruning.size > 0 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return pruning.size === 0;
+}
+
+/**
+ * Pure commit-point recovery decision for a persisted BackupPruneJournal entry:
+ *   - `parentStillExists === true`: commit point (`Backup.deleteOne(parent)`) was NOT reached,
+ *     so reverse all child file/manifest/DB mutations back to the pre-prune state.
+ *   - `parentStillExists === false`: commit point PASSED, so finalize cleanup of any leftover files.
+ */
+export function decideJournalRecoveryAction(parentStillExists: boolean): 'reverse' | 'finalize' {
+    return parentStillExists ? 'reverse' : 'finalize';
+}
 
 function cloneProgress(progress: PruneProgress): PruneProgress {
     return { ...progress, errors: [...progress.errors] };
@@ -138,6 +184,7 @@ export interface PruneResult {
     removed: number;
     errors: string[];
     skippedRunning?: boolean;
+    aborted?: boolean;
 }
 
 /**
@@ -772,6 +819,118 @@ function getLocalOverwriteTarget(targetBackup: IBackup): { root: string; abs: st
     return null;
 }
 
+function resolveSafeLocalFile(location: BackupLocation, relPath: string): { root: string; abs: string } | null {
+    if (location === 'custom') {
+        const backupRoot = getBackupRoot();
+        if (!backupRoot) return null;
+        const abs = resolveLocalBackupPath({ path: relPath, location }, { backupRoot });
+        return abs ? { root: backupRoot, abs } : null;
+    }
+    const localRoot = getLocalStorageRoot();
+    if (!localRoot) return null;
+    const abs = resolveLocalBackupPath({ path: relPath, location }, { localStorageRoot: localRoot });
+    return abs ? { root: localRoot, abs } : null;
+}
+
+/** Creates an instant hardlink snapshot of `sourceAbs` at `backupCopyAbs` (copying if hardlinks fail). */
+async function createRollbackCopy(sourceAbs: string, backupCopyAbs: string): Promise<void> {
+    await fsp.rm(/*turbopackIgnore: true*/ backupCopyAbs, { force: true }).catch(() => undefined);
+    try {
+        await fsp.link(/*turbopackIgnore: true*/ sourceAbs, /*turbopackIgnore: true*/ backupCopyAbs);
+    } catch {
+        await fsp.copyFile(/*turbopackIgnore: true*/ sourceAbs, /*turbopackIgnore: true*/ backupCopyAbs);
+    }
+}
+
+/** Safely reverses an uncommitted `BackupPruneJournal` entry back to the exact pre-prune state. */
+async function reversePruneJournal(journal: IBackupPruneJournal): Promise<void> {
+    const childTarget = resolveSafeLocalFile(journal.childLocation, journal.childPath);
+    if (childTarget) {
+        await assertBackupPathWithinRoot(childTarget.root, childTarget.abs, false).catch(() => undefined);
+        const partialAbs = journal.partialPath || `${childTarget.abs}.merge.partial`;
+        await fsp.rm(/*turbopackIgnore: true*/ partialAbs, { force: true }).catch(() => undefined);
+
+        const bakAbs = journal.backupCopyPath || `${childTarget.abs}.prune.bak`;
+        const bakExists = await fsp.access(/*turbopackIgnore: true*/ bakAbs).then(() => true, () => false);
+        if (bakExists) {
+            await assertBackupPathWithinRoot(childTarget.root, bakAbs, false);
+            await fsp.rename(/*turbopackIgnore: true*/ bakAbs, /*turbopackIgnore: true*/ childTarget.abs);
+        }
+    }
+
+    const originalManifestBuf = extractBinaryBuffer(journal.childOriginalManifest);
+    if (originalManifestBuf) {
+        await BackupManifest.updateOne(
+            { backupId: journal.childId },
+            { $set: { backupId: journal.childId, data: originalManifestBuf } },
+            { upsert: true },
+        );
+    }
+
+    const restoreFields: Record<string, unknown> = {
+        snapshotType: journal.childOriginalSnapshotType,
+        parentId: journal.childOriginalParentId ?? null,
+        sizeBytes: journal.childOriginalSizeBytes,
+    };
+    if (journal.childOriginalChangedFiles !== undefined && journal.childOriginalChangedFiles !== null) {
+        restoreFields.changedFiles = journal.childOriginalChangedFiles;
+    }
+    if (journal.childOriginalDeletedFiles !== undefined && journal.childOriginalDeletedFiles !== null) {
+        restoreFields.deletedFiles = journal.childOriginalDeletedFiles;
+    }
+    await Backup.updateOne({ _id: journal.childId }, { $set: restoreFields });
+    await BackupPruneJournal.deleteOne({ _id: journal._id });
+}
+
+/** Cleans up temporary files & leftover parent artifacts for a journal whose commit point already passed. */
+async function finalizePruneJournal(journal: IBackupPruneJournal): Promise<void> {
+    const childTarget = resolveSafeLocalFile(journal.childLocation, journal.childPath);
+    if (childTarget) {
+        await assertBackupPathWithinRoot(childTarget.root, childTarget.abs, false).catch(() => undefined);
+        const partialAbs = journal.partialPath || `${childTarget.abs}.merge.partial`;
+        const bakAbs = journal.backupCopyPath || `${childTarget.abs}.prune.bak`;
+        await fsp.rm(/*turbopackIgnore: true*/ partialAbs, { force: true }).catch(() => undefined);
+        await fsp.rm(/*turbopackIgnore: true*/ bakAbs, { force: true }).catch(() => undefined);
+    }
+    await deleteManifest(journal.parentId).catch(() => undefined);
+    await deleteBackupFile({ path: journal.parentPath, location: journal.parentLocation }).catch(() => undefined);
+    await BackupPruneJournal.deleteOne({ _id: journal._id });
+}
+
+/**
+ * Reverses any interrupted or crashed prune transactions left over from a previous shutdown/crash
+ * (or cleans up leftover temp files if the parent deletion commit point already completed).
+ */
+export async function recoverInterruptedPrunes(): Promise<{ reversed: number; finalized: number; errors: string[] }> {
+    await dbConnect();
+    const journals = await BackupPruneJournal.find({}).sort({ createdAt: -1 });
+    let reversed = 0;
+    let finalized = 0;
+    const errors: string[] = [];
+
+    for (const journal of journals) {
+        try {
+            const parentStillExists = Boolean(await Backup.exists({ _id: journal.parentId }));
+            const action = decideJournalRecoveryAction(parentStillExists);
+            if (action === 'reverse') {
+                await reversePruneJournal(journal);
+                reversed += 1;
+                console.log(`[backups] Reversed interrupted prune of ${journal.parentId} into ${journal.childId}`);
+            } else {
+                await finalizePruneJournal(journal);
+                finalized += 1;
+                console.log(`[backups] Finalized committed prune cleanup for ${journal.parentId}`);
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            errors.push(`${journal.parentId}: ${msg}`);
+            console.warn(`[backups] Failed to recover prune journal ${String(journal._id)}:`, msg);
+        }
+    }
+
+    return { reversed, finalized, errors };
+}
+
 /**
  * Merges `parent` + `child` straight into `targetBackup`'s directory (`.merge.partial` -> atomic rename)
  * when on local disk, avoiding any /tmp copy or space bloat. Falls back to /tmp only for WebDAV.
@@ -780,6 +939,11 @@ async function mergeAndOverwriteBackup(
     parent: IBackup,
     child: IBackup,
     targetBackup: IBackup,
+    hooks?: {
+        checkAbort?: () => boolean;
+        onPaths?: (paths: { partialPath: string | null; backupCopyPath: string | null }) => Promise<void>;
+        onMergedFile?: () => Promise<void>;
+    },
 ): Promise<{ mergedSizeBytes: number; mergedManifest: SnapshotManifest }> {
     const parentManifest = await loadManifest(String(parent._id));
     const childManifest = await loadManifest(String(child._id));
@@ -792,14 +956,19 @@ async function mergeAndOverwriteBackup(
     const localTarget = getLocalOverwriteTarget(targetBackup);
     let tempDir: string | null = null;
     let partialPath: string;
+    let backupCopyPath: string | null = null;
     const ancestorCleanups: Array<() => Promise<void>> = [];
 
     if (localTarget) {
         await assertBackupPathWithinRoot(localTarget.root, localTarget.abs, false);
         partialPath = `${localTarget.abs}.merge.partial`;
+        backupCopyPath = `${localTarget.abs}.prune.bak`;
+        await createRollbackCopy(localTarget.abs, backupCopyPath);
+        await hooks?.onPaths?.({ partialPath, backupCopyPath });
     } else {
         tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mc-snap-out-'));
         partialPath = path.join(tempDir, 'merged.zip');
+        await hooks?.onPaths?.({ partialPath: null, backupCopyPath: null });
     }
 
     // Lazily open ancestor chain [base, ..., grandparent] when merging two deltas that carry binary patches
@@ -892,8 +1061,13 @@ async function mergeAndOverwriteBackup(
             mergeOptions,
         );
 
+        if (hooks?.checkAbort?.()) {
+            throw new PruneAbortedError();
+        }
+
         if (localTarget) {
             await fsp.rename(partialPath, localTarget.abs);
+            await hooks?.onMergedFile?.();
             return { mergedSizeBytes: sizeBytes, mergedManifest };
         }
 
@@ -901,7 +1075,11 @@ async function mergeAndOverwriteBackup(
         if (buffer.length > MAX_WEBDAV_BYTES) {
             throw new Error('Merged snapshot exceeds the WebDAV upload limit.');
         }
+        if (hooks?.checkAbort?.()) {
+            throw new PruneAbortedError();
+        }
         await serverStorage.uploadFile(targetBackup.path, buffer, true);
+        await hooks?.onMergedFile?.();
         return { mergedSizeBytes: buffer.length, mergedManifest };
     } catch (error) {
         await fsp.rm(partialPath, { force: true }).catch(() => undefined);
@@ -915,27 +1093,91 @@ async function mergeAndOverwriteBackup(
 }
 
 /**
- * Folds `parent` into `child` so `child` inherits `parent`'s role and files with `child`'s changes overlaid
- * and deletions applied. Guarantees zero data loss when removing a base or middle snapshot.
+ * Folds `parent` into `child` with a durable `BackupPruneJournal` record so any shutdown, error,
+ * or hard crash before `parent` is committed deleted can reverse `child` verbatim.
  */
-async function mergeParentIntoChild(parent: IBackup, child: IBackup): Promise<void> {
-    const { mergedSizeBytes, mergedManifest } = await mergeAndOverwriteBackup(parent, child, child);
-    await saveManifest(String(child._id), mergedManifest);
-    const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
-    const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
+async function mergeParentIntoChild(
+    parent: IBackup,
+    child: IBackup,
+    options?: { checkAbort?: () => boolean },
+): Promise<IBackupPruneJournal> {
+    const childId = String(child._id);
+    const parentId = String(parent._id);
+    const origManifestDoc = await BackupManifest.findOne({ backupId: childId });
+    const origManifestBuf = extractBinaryBuffer(origManifestDoc?.data);
+    if (!origManifestBuf) {
+        throw new Error(`Cannot prune snapshot ${parentId}: child manifest for ${childId} is missing.`);
+    }
 
-    await Backup.updateOne(
-        { _id: child._id },
-        {
-            $set: {
-                snapshotType: newSnapshotType,
-                parentId: newParentId,
-                sizeBytes: mergedSizeBytes,
-                changedFiles: Object.keys(mergedManifest.entries).length,
-                deletedFiles: mergedManifest.deleted.length,
+    const journal = await BackupPruneJournal.create({
+        serverId: parent.serverId,
+        parentId,
+        parentPath: parent.path,
+        parentLocation: parent.location === 'custom' ? 'custom' : 'storage',
+        childId,
+        childPath: child.path,
+        childLocation: child.location === 'custom' ? 'custom' : 'storage',
+        childOriginalSnapshotType: (child.snapshotType ?? 'full') as 'base' | 'delta' | 'full',
+        childOriginalParentId: child.parentId ?? null,
+        childOriginalSizeBytes: child.sizeBytes,
+        childOriginalChangedFiles: child.changedFiles ?? null,
+        childOriginalDeletedFiles: child.deletedFiles ?? null,
+        childOriginalManifest: origManifestBuf,
+        status: 'preparing',
+    });
+
+    try {
+        const { mergedSizeBytes, mergedManifest } = await mergeAndOverwriteBackup(parent, child, child, {
+            checkAbort: options?.checkAbort,
+            onPaths: async ({ partialPath, backupCopyPath }) => {
+                await BackupPruneJournal.updateOne(
+                    { _id: journal._id },
+                    { $set: { partialPath, backupCopyPath } },
+                );
+                journal.partialPath = partialPath;
+                journal.backupCopyPath = backupCopyPath;
             },
-        },
-    );
+            onMergedFile: async () => {
+                await BackupPruneJournal.updateOne(
+                    { _id: journal._id },
+                    { $set: { status: 'merged-files' } },
+                );
+                journal.status = 'merged-files';
+            },
+        });
+
+        await saveManifest(childId, mergedManifest);
+        const newSnapshotType = parent.snapshotType === 'base' ? 'base' : 'delta';
+        const newParentId = parent.snapshotType === 'base' ? null : (parent.parentId ?? null);
+
+        await Backup.updateOne(
+            { _id: child._id },
+            {
+                $set: {
+                    snapshotType: newSnapshotType,
+                    parentId: newParentId,
+                    sizeBytes: mergedSizeBytes,
+                    changedFiles: Object.keys(mergedManifest.entries).length,
+                    deletedFiles: mergedManifest.deleted.length,
+                },
+            },
+        );
+        await BackupPruneJournal.updateOne(
+            { _id: journal._id },
+            { $set: { status: 'updated-child' } },
+        );
+        journal.status = 'updated-child';
+
+        if (options?.checkAbort?.()) {
+            throw new PruneAbortedError();
+        }
+        return journal;
+    } catch (error) {
+        await reversePruneJournal(journal).catch(revErr => {
+            console.warn(`[backups] Failed immediate rollback for prune journal ${String(journal._id)}:`, revErr);
+        });
+        throw error;
+    }
 }
 
 /**
@@ -970,15 +1212,18 @@ async function mergeChildIntoParent(parent: IBackup, child: IBackup): Promise<vo
  *   - Otherwise, if another snapshot depends on it (`parentId === backup._id`), folds `backup` forward into
  *     its child first before removing `backup`'s file, manifest, and DB record.
  */
-export async function deleteBackup(backup: IBackup, options?: { foldIntoParent?: boolean }): Promise<void> {
+export async function deleteBackup(
+    backup: IBackup,
+    options?: { foldIntoParent?: boolean; checkAbort?: () => boolean },
+): Promise<void> {
     await dbConnect();
     const id = String(backup._id);
 
-    // Chunk-dedup snapshots are self-contained: delete record + manifest and GC unreferenced chunks
+    // Chunk-dedup snapshots are self-contained: delete DB record first so crashes leave recoverable state
     if (backup.engine === 'chunk-dedup') {
         const location: BackupLocation = backup.location === 'custom' ? 'custom' : 'storage';
-        await deleteManifest(id);
         await Backup.deleteOne({ _id: backup._id });
+        await deleteManifest(id).catch(() => undefined);
         await gcChunksForLocation(location);
         return;
     }
@@ -987,23 +1232,55 @@ export async function deleteBackup(backup: IBackup, options?: { foldIntoParent?:
         const parent = await Backup.findOne({ _id: backup.parentId, serverId: backup.serverId });
         if (parent && (parent.snapshotType === 'base' || parent.snapshotType === 'delta')) {
             await mergeChildIntoParent(parent, backup);
-            await deleteBackupFile(backup);
-            await deleteManifest(id);
             await Backup.deleteOne({ _id: backup._id });
+            await deleteManifest(id).catch(() => undefined);
+            await deleteBackupFile(backup).catch(() => undefined);
             return;
         }
     }
 
-    if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
-        const children = await Backup.find({ serverId: backup.serverId, parentId: id }).sort({ createdAt: 1 });
-        for (const child of children) {
-            await mergeParentIntoChild(backup, child);
+    const activeJournals: IBackupPruneJournal[] = [];
+    try {
+        if (backup.snapshotType === 'base' || backup.snapshotType === 'delta') {
+            const children = await Backup.find({ serverId: backup.serverId, parentId: id }).sort({ createdAt: 1 });
+            for (const child of children) {
+                if (options?.checkAbort?.()) {
+                    throw new PruneAbortedError();
+                }
+                const journal = await mergeParentIntoChild(backup, child, { checkAbort: options?.checkAbort });
+                activeJournals.push(journal);
+            }
         }
+
+        if (options?.checkAbort?.()) {
+            throw new PruneAbortedError();
+        }
+
+        // COMMIT POINT: delete the parent DB record first. Any interruption before this reverses all child
+        // merges back to the pre-prune state; any interruption after this simply cleans up leftover files.
+        if (activeJournals.length > 0) {
+            await BackupPruneJournal.updateMany(
+                { _id: { $in: activeJournals.map(j => j._id) } },
+                { $set: { status: 'committing' } },
+            );
+        }
+        await Backup.deleteOne({ _id: backup._id });
+    } catch (error) {
+        for (const journal of [...activeJournals].reverse()) {
+            await reversePruneJournal(journal).catch(revErr => {
+                console.warn(`[backups] Failed to roll back prune journal ${String(journal._id)}:`, revErr);
+            });
+        }
+        throw error;
     }
 
-    await deleteBackupFile(backup);
-    await deleteManifest(id);
-    await Backup.deleteOne({ _id: backup._id });
+    await deleteManifest(id).catch(() => undefined);
+    await deleteBackupFile(backup).catch(() => undefined);
+    for (const journal of activeJournals) {
+        await finalizePruneJournal(journal).catch(cleanErr => {
+            console.warn(`[backups] Failed to finalize prune journal ${String(journal._id)}:`, cleanErr);
+        });
+    }
 }
 
 export interface RollbackResult {
@@ -1319,6 +1596,26 @@ export async function pruneBackupsDetailed(
         }
 
         for (const backup of surplus) {
+            if (isPruneAbortRequested()) {
+                publish({
+                    serverId,
+                    active: false,
+                    targetKeep: keep,
+                    total,
+                    completed,
+                    remaining: Math.max(0, total - completed),
+                    removed,
+                    failed,
+                    currentFile: null,
+                    phase: 'done',
+                    errors: ['Prune was interrupted and safely stopped. Any in-progress backup merge was reversed.'],
+                    aborted: true,
+                    startedAt,
+                    finishedAt: new Date().toISOString(),
+                });
+                return { removed, errors, aborted: true };
+            }
+
             const id = String(backup._id);
             const label = backup.fileName || id;
             publish({
@@ -1346,46 +1643,68 @@ export async function pruneBackupsDetailed(
 
                 if (current.engine === 'chunk-dedup') {
                     touchedChunkLocations.add(current.location === 'custom' ? 'custom' : 'storage');
-                    await deleteManifest(id).catch(() => undefined);
                     await Backup.deleteOne({ _id: current._id });
+                    await deleteManifest(id).catch(() => undefined);
                     removed += 1;
                 } else if (current.snapshotType === 'base' || current.snapshotType === 'delta') {
                     const childCount = await Backup.countDocuments({ serverId: current.serverId, parentId: id });
                     if (childCount === 0) {
-                        await deleteBackupFile(current).catch(() => undefined);
-                        await deleteManifest(id).catch(() => undefined);
+                        // Delete DB record first so an unexpected crash never leaves a dangling DB reference
                         await Backup.deleteOne({ _id: current._id });
+                        await deleteManifest(id).catch(() => undefined);
+                        await deleteBackupFile(current).catch(() => undefined);
                         removed += 1;
                     } else {
-                        await deleteBackup(current);
+                        await deleteBackup(current, { checkAbort: isPruneAbortRequested });
                         removed += 1;
                     }
                 } else {
-                    await deleteBackup(current);
+                    await deleteBackup(current, { checkAbort: isPruneAbortRequested });
                     removed += 1;
                 }
             } catch (error) {
+                if (error instanceof PruneAbortedError) {
+                    publish({
+                        serverId,
+                        active: false,
+                        targetKeep: keep,
+                        total,
+                        completed,
+                        remaining: Math.max(0, total - completed),
+                        removed,
+                        failed,
+                        currentFile: label,
+                        phase: 'done',
+                        errors: ['Prune was interrupted; the in-progress backup merge was safely reversed.'],
+                        aborted: true,
+                        startedAt,
+                        finishedAt: new Date().toISOString(),
+                    });
+                    return { removed, errors, aborted: true };
+                }
                 const msg = error instanceof Error ? error.message : String(error);
                 failed += 1;
                 errors.push(`${label}: ${msg}`);
                 console.warn(`[backups] Failed to prune backup ${label} for ${serverId}:`, msg);
             } finally {
-                completed += 1;
-                publish({
-                    serverId,
-                    active: true,
-                    targetKeep: keep,
-                    total,
-                    completed,
-                    remaining: Math.max(0, total - completed),
-                    removed,
-                    failed,
-                    currentFile: label,
-                    phase: 'deleting',
-                    errors: errors.slice(0, 10),
-                    startedAt,
-                    finishedAt: null,
-                });
+                if (!isPruneAbortRequested()) {
+                    completed += 1;
+                    publish({
+                        serverId,
+                        active: true,
+                        targetKeep: keep,
+                        total,
+                        completed,
+                        remaining: Math.max(0, total - completed),
+                        removed,
+                        failed,
+                        currentFile: label,
+                        phase: 'deleting',
+                        errors: errors.slice(0, 10),
+                        startedAt,
+                        finishedAt: null,
+                    });
+                }
             }
         }
 
@@ -1601,6 +1920,9 @@ export async function findDueServers(now = Date.now()): Promise<IServer[]> {
 /** The background job: makes the backups that are due and removes the ones beyond the number to keep */
 export async function runScheduledBackups(): Promise<string[]> {
     await dbConnect();
+    await recoverInterruptedPrunes().catch(error => {
+        console.warn('[backups] Pre-schedule prune recovery warning:', error instanceof Error ? error.message : error);
+    });
     const defaults = await getBackupDefaults();
     const notes: string[] = [];
     const backedUpIds = new Set<string>();
