@@ -197,6 +197,131 @@ export class DockerImageUpdater {
      * Check for available image updates across servers and proxies by comparing container images
      * against locally pulled image IDs and remote registry digests.
      */
+    /**
+     * Checks a single server or proxy container for an available Docker image update.
+     * Reuses the same local-image-ID and registry-digest comparison as `checkForUpdates`.
+     */
+    async checkServerUpdate(
+        serverId: string,
+        options: { refresh?: boolean } = {},
+    ): Promise<{
+        found: boolean;
+        updateAvailable: boolean;
+        currentImage?: string;
+        targetImage?: string;
+        currentDigest?: string | null;
+        remoteDigest?: string | null;
+        stackName?: string;
+        imported: boolean;
+        canUpdate: boolean;
+        reason?: string;
+        checkedAt: string;
+    }> {
+        const checkedAt = new Date().toISOString();
+        await dbConnect();
+        const server = await Server.findOne({ uniqueId: serverId });
+        if (!server) {
+            return {
+                found: false,
+                updateAvailable: false,
+                imported: false,
+                canUpdate: false,
+                reason: 'Server not found.',
+                checkedAt,
+            };
+        }
+
+        const environments = await portainer.getEnvironments();
+        const preferredEnvs = server.environmentId
+            ? [
+                ...environments.filter(env => env.Id === server.environmentId),
+                ...environments.filter(env => env.Id !== server.environmentId),
+            ]
+            : environments;
+
+        const candidateNames = new Set([getContainerName(server), `mc-${server.uniqueId}`]);
+        let matchedEnvId: number | null = null;
+        let matchedContainer: PortainerContainer | undefined;
+
+        for (const env of preferredEnvs) {
+            const list = await portainer.getContainers(env.Id, true).catch(() => []);
+            const found = list.find(c => c.Names?.some(n => candidateNames.has(n.replace(/^\//, ''))));
+            if (found) {
+                matchedEnvId = env.Id;
+                matchedContainer = found;
+                break;
+            }
+        }
+
+        if (!matchedContainer || matchedEnvId === null) {
+            return {
+                found: false,
+                updateAvailable: false,
+                imported: Boolean(server.imported),
+                canUpdate: false,
+                reason: 'Container was not found in Portainer.',
+                checkedAt,
+            };
+        }
+
+        let detailsImage: string | undefined;
+        if (matchedContainer.Image.startsWith('sha256:')) {
+            const details = await portainer.getContainerDetails(matchedContainer.Id, matchedEnvId).catch(() => null);
+            detailsImage = details?.Config?.Image;
+        }
+
+        const targetImage = this.resolveTargetImage(server, matchedContainer, detailsImage);
+        const currentImage = normalizeImageRef(detailsImage || matchedContainer.Image);
+        const stackName = matchedContainer.Labels?.['com.docker.compose.project']
+            || (server.kind === 'proxy'
+                ? (server.proxy as ProxySettings | undefined)?.stackName
+                : !server.imported
+                    ? `minecraft-${server.uniqueId}`
+                    : undefined);
+
+        const localTagId = await portainer.getImageId(targetImage, matchedEnvId);
+        let updateAvailable = Boolean(localTagId && matchedContainer.ImageID && localTagId !== matchedContainer.ImageID);
+
+        const imgLookup = matchedContainer.ImageID || targetImage;
+        const imgDetails = await portainer.getImageDetails(imgLookup, matchedEnvId).catch(() => null);
+        const currentDigest = imgDetails?.RepoDigests?.[0]?.split('@')[1] ?? null;
+        const remoteDigest = await portainer.getDistributionDigest(targetImage, matchedEnvId).catch(() => null);
+
+        if (!updateAvailable) {
+            if (remoteDigest) {
+                updateAvailable = isDigestOutdated(imgDetails?.RepoDigests, remoteDigest);
+            } else if (options.refresh) {
+                await portainer.pullImage(targetImage, matchedEnvId).catch(() => undefined);
+                const pulledId = await portainer.getImageId(targetImage, matchedEnvId);
+                updateAvailable = Boolean(pulledId && matchedContainer.ImageID && pulledId !== matchedContainer.ImageID);
+            }
+        }
+
+        let canUpdate = true;
+        let reason: string | undefined;
+        if (server.imported) {
+            const stack = stackName ? await portainer.getStackByName(stackName).catch(() => null) : null;
+            if (!stack) {
+                canUpdate = false;
+                reason = 'No Portainer stack found for this imported container; update it where its container is defined.';
+            }
+        }
+
+        return {
+            found: true,
+            updateAvailable,
+            currentImage,
+            targetImage,
+            currentDigest,
+            remoteDigest,
+            stackName,
+            imported: Boolean(server.imported),
+            canUpdate,
+            ...(reason ? { reason } : {}),
+            checkedAt,
+        };
+    }
+
     async checkForUpdates(options: { refresh?: boolean } = {}): Promise<{
         updatesAvailable: boolean;
         containers: ServerUpdateStatus[];
