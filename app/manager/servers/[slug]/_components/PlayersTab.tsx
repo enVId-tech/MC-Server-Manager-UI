@@ -130,10 +130,13 @@ function formatLastSeen(value?: string): string {
 }
 
 /** Player directory & administrative controls for both regular servers and proxies. */
-export default function PlayersTab({ info, running, onChanged }: {
+export default function PlayersTab({ info, running, onChanged, initialFilter = 'all', activeFilter: controlledFilter, onFilterChange }: {
     info: ServerInfo;
     running: boolean;
     onChanged: () => void;
+    initialFilter?: FilterMode;
+    activeFilter?: FilterMode;
+    onFilterChange?: (filter: FilterMode) => void;
 }) {
     const { showNotification, showConfirmDialog } = useNotifications();
     const [players, setPlayers] = useState<ManagedPlayer[]>([]);
@@ -145,7 +148,13 @@ export default function PlayersTab({ info, running, onChanged }: {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    const [filter, setFilter] = useState<FilterMode>('all');
+    const [uncontrolledFilter, setUncontrolledFilter] = useState<FilterMode>(initialFilter);
+    const filter = controlledFilter ?? uncontrolledFilter;
+
+    const selectFilter = (next: FilterMode) => {
+        if (controlledFilter === undefined) setUncontrolledFilter(next);
+        onFilterChange?.(next);
+    };
     const [query, setQuery] = useState('');
     const [showAllUuids, setShowAllUuids] = useState(false);
     const [revealedUuids, setRevealedUuids] = useState<Record<string, boolean>>({});
@@ -442,7 +451,7 @@ export default function PlayersTab({ info, running, onChanged }: {
                                 key={mode}
                                 type="button"
                                 className={`${styles.tab} ${filter === mode ? styles.active : ''}`}
-                                onClick={() => setFilter(mode)}
+                                onClick={() => selectFilter(mode)}
                             >
                                 {label}
                             </button>

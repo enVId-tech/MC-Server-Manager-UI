@@ -39,16 +39,36 @@ interface Feedback {
 const TAB_ORDER: SettingsTab[] = ['general', 'world', 'mods', 'advanced', 'properties'];
 
 /** Every setting of the Minecraft container, editable from the server dashboard. */
-export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged }: { serverSlug: string; uniqueId?: string; onVersionChanged?: () => void }) {
+export default function ServerSettings({
+    serverSlug,
+    uniqueId,
+    onVersionChanged,
+    initialTab = 'general',
+    activeTab: controlledTab,
+    onTabChange,
+}: {
+    serverSlug: string;
+    uniqueId?: string;
+    onVersionChanged?: () => void;
+    initialTab?: SettingsTab;
+    activeTab?: SettingsTab;
+    onTabChange?: (tab: SettingsTab) => void;
+}) {
     const [loaded, setLoaded] = useState<LoadedSettings | null>(null);
     const [reloadTick, setReloadTick] = useState(0);
     const [values, setValues] = useState<OptionValues>({});
     const [properties, setProperties] = useState<Record<string, string>>({});
-    const [tab, setTab] = useState<SettingsTab>('general');
+    const [uncontrolledTab, setUncontrolledTab] = useState<SettingsTab>(initialTab);
+    const tab = controlledTab ?? uncontrolledTab;
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [dirty, setDirty] = useState(false);
     const [feedback, setFeedback] = useState<Feedback | null>(null);
+
+    const selectTab = useCallback((next: SettingsTab) => {
+        if (controlledTab === undefined) setUncontrolledTab(next);
+        onTabChange?.(next);
+    }, [controlledTab, onTabChange]);
 
     useEffect(() => {
         let cancelled = false;
@@ -192,7 +212,7 @@ export default function ServerSettings({ serverSlug, uniqueId, onVersionChanged 
                         role="tab"
                         aria-selected={tab === id}
                         className={`${styles.tab} ${tab === id ? styles.active : ''}`}
-                        onClick={() => setTab(id)}
+                        onClick={() => selectTab(id)}
                     >
                         {tabLabels[id]}
                     </button>
