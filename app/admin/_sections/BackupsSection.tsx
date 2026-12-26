@@ -323,6 +323,41 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
         });
     };
 
+    const autoCount = (backups ?? []).filter(item => item.kind === 'auto').length;
+    const excessAuto = Math.max(0, autoCount - server.policy.keep);
+
+    const pruneServer = () => {
+        if (backups && excessAuto === 0) {
+            showNotification({ type: 'info', title: 'Backups', message: `${server.serverName} is already within the limit (${autoCount} of ${server.policy.keep} automatic backups).` });
+            return;
+        }
+        showConfirmDialog({
+            title: 'Prune old automatic backups',
+            message: `Delete oldest automatic backups of ${server.serverName} beyond the limit of ${server.policy.keep}${excessAuto > 0 ? ` (${excessAuto} to remove)` : ''}? Manual backups are never deleted. This cannot be undone.`,
+            confirmText: 'Prune to limit',
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy('prune');
+                const { ok, body } = await adminSend(url, 'POST', { uniqueId: server.uniqueId, action: 'prune' });
+                setBusy(null);
+                const pruned = Number(body.pruned ?? 0);
+                const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+                showNotification({
+                    type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+                    title: 'Backups',
+                    message: !ok
+                        ? body.message ?? 'Could not prune backups.'
+                        : body.skippedRunning
+                            ? 'A backup or rollback is currently running for this server.'
+                            : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'} for ${server.serverName}.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
+                });
+                onChanged();
+                await loadBackups();
+            },
+        });
+    };
+
     return (
         <section className={styles.card}>
             <div className={styles.cardHeader}>
@@ -410,7 +445,21 @@ function ServerPanel({ server, defaults, onChanged }: { server: BackupsData['ser
                 <p className={styles.hint} style={{ marginTop: '0.5rem' }}>Administrators can trigger a manual backup at any time regardless of this server&apos;s schedule. Incremental falls back to a base snapshot if no compatible chain exists yet.</p>
             </div>
 
-            <h3>Backups ({backups?.length ?? '…'})</h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.5rem' }}>
+                <h3 style={{ margin: 0 }}>Backups ({backups?.length ?? '…'})</h3>
+                <button
+                    type="button"
+                    className={`${styles.btn} ${styles.small} ${excessAuto > 0 ? styles.danger : ''}`}
+                    disabled={busy !== null || server.running || backups === null || excessAuto === 0}
+                    onClick={pruneServer}
+                >
+                    {busy === 'prune'
+                        ? 'Pruning…'
+                        : excessAuto > 0
+                            ? `Prune ${excessAuto} to limit (${server.policy.keep})`
+                            : `Within limit (${server.policy.keep})`}
+                </button>
+            </div>
             {backups?.length === 0 && <p className={styles.mutedText}>No backups yet.</p>}
             {backups && backups.length > 0 && (
                 <div className={styles.tableWrap}>
@@ -469,6 +518,23 @@ export default function BackupsSection() {
     const [search, setSearch] = useState('');
     const [selected, setSelected] = useState<string | null>(null);
     const [runningServerId, setRunningServerId] = useState<string | null>(null);
+    const [pruningAll, setPruningAll] = useState(false);
+
+    const pruneAll = async () => {
+        setPruningAll(true);
+        const { ok, body } = await adminSend('/api/admin/backups', 'POST', { action: 'prune-all' });
+        setPruningAll(false);
+        const pruned = Number(body.pruned ?? 0);
+        const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+        showNotification({
+            type: !ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+            title: 'Backups',
+            message: !ok
+                ? body.message ?? 'Could not prune backups.'
+                : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'} across all servers.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
+        });
+        void backups.reload();
+    };
 
     const servers = useMemo(() => {
         const term = search.trim().toLowerCase();
@@ -493,6 +559,9 @@ export default function BackupsSection() {
                     <p>Every server backs up worlds and dimensions by default. Administrators can trigger backups or change rules and full-server scope for any server here or on the server&apos;s own Backups tab.</p>
                 </div>
                 <div className={styles.headerActions}>
+                    <button className={styles.btn} onClick={() => void pruneAll()} disabled={pruningAll || backups.loading}>
+                        {pruningAll ? 'Pruning…' : 'Prune all to limit'}
+                    </button>
                     <button className={styles.btn} onClick={() => void backups.reload()} disabled={backups.loading}>Refresh</button>
                 </div>
             </div>

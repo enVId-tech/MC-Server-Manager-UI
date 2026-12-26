@@ -121,6 +121,19 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ success: true, policy: applied, rawPolicy: policy, pruned, pruneErrors });
         }
 
+        if (body.action === 'prune') {
+            const defaults = await getBackupDefaults();
+            const applied = effectivePolicy(server, defaults);
+            const res = await pruneBackupsDetailed(server.uniqueId, applied.keep);
+            return NextResponse.json({
+                success: true,
+                pruned: res.removed,
+                pruneErrors: res.errors,
+                skippedRunning: Boolean(res.skippedRunning),
+                keep: applied.keep,
+            });
+        }
+
         if (body.action === 'create') {
             const hasScope = body.scope !== undefined && body.scope !== null && body.scope !== '';
             const scopeOverride = hasScope ? normalizeScope(body.scope) : undefined;

@@ -299,12 +299,56 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         });
     };
 
+    const pruneToLimit = () => {
+        if (!data) return;
+        const autoCount = data.backups.filter(item => item.kind === 'auto').length;
+        const excess = Math.max(0, autoCount - data.policy.keep);
+        if (excess === 0) {
+            showNotification({ type: 'info', title: 'Backups', message: `Already within the limit (${autoCount} of ${data.policy.keep} automatic backups).` });
+            return;
+        }
+        showConfirmDialog({
+            title: 'Prune old automatic backups',
+            message: `Delete the ${excess} oldest automatic backup${excess === 1 ? '' : 's'} to fit the limit of ${data.policy.keep}? Manual backups are never deleted. This cannot be undone.`,
+            confirmText: `Prune ${excess} backup${excess === 1 ? '' : 's'}`,
+            cancelText: 'Cancel',
+            variant: 'danger',
+            onConfirm: async () => {
+                setBusy('prune');
+                try {
+                    const response = await fetch('/api/server/backups', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ uniqueId, action: 'prune' }),
+                    });
+                    const body = await response.json().catch(() => ({}));
+                    const pruned = Number(body.pruned ?? 0);
+                    const pruneErrors: string[] = Array.isArray(body.pruneErrors) ? body.pruneErrors : [];
+                    showNotification({
+                        type: !response.ok ? 'error' : pruneErrors.length > 0 ? 'warning' : 'success',
+                        title: 'Backups',
+                        message: !response.ok
+                            ? body.message ?? 'Could not prune backups.'
+                            : body.skippedRunning
+                                ? 'A backup or rollback is currently running. Try again once it finishes.'
+                                : `Deleted ${pruned} oldest automatic backup${pruned === 1 ? '' : 's'}.${pruneErrors.length > 0 ? ` ${pruneErrors.length} failed (${pruneErrors[0]}).` : ''}`,
+                    });
+                    await load();
+                } finally {
+                    setBusy(null);
+                }
+            },
+        });
+    };
+
     if (error) return <div className={`${styles.notice} ${styles.error}`}>{error}</div>;
     if (!data) return <div className={styles.card}><div className={styles.loading}>Reading the backups…</div></div>;
 
     const { policy } = data;
     const isAdmin = Boolean(data.isAdmin);
     const defaults = data.defaults;
+    const autoCount = data.backups.filter(item => item.kind === 'auto').length;
+    const excessAuto = Math.max(0, autoCount - policy.keep);
 
     return (
         <div className={`${styles.grid} ${styles.cols2}`}>
@@ -472,7 +516,27 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
             <section className={styles.card}>
                 <div className={styles.cardHeader}>
                     <h2><span className={styles.cardIcon}><FaArchive aria-hidden="true" /></span> Backups</h2>
-                    <span className={`${styles.badge} ${styles.info}`}>{data.backups.length} saved</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <span className={`${styles.badge} ${excessAuto > 0 ? styles.warn : styles.info}`}>
+                            {data.backups.length} saved{autoCount !== data.backups.length ? ` (${autoCount} auto)` : ''}
+                        </span>
+                        {isAdmin && (
+                            <button
+                                type="button"
+                                className={`${styles.btn} ${styles.small} ${excessAuto > 0 ? styles.danger : ''}`}
+                                disabled={busy !== null || data.running || excessAuto === 0}
+                                onClick={pruneToLimit}
+                                title={`Keep newest ${policy.keep} automatic backups and delete oldest excess backups`}
+                            >
+                                <FaTrash aria-hidden="true" />{' '}
+                                {busy === 'prune'
+                                    ? 'Pruning…'
+                                    : excessAuto > 0
+                                        ? `Prune ${excessAuto} to limit (${policy.keep})`
+                                        : `Within limit (${policy.keep})`}
+                            </button>
+                        )}
+                    </div>
                 </div>
                 {data.backups.length === 0 && <div className={styles.empty}>No backups yet.</div>}
                 {data.backups.map(item => (

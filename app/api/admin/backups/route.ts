@@ -84,3 +84,29 @@ export async function PUT(request: NextRequest) {
     }
     return NextResponse.json({ success: true, defaults, pruned, pruneErrors });
 }
+
+export async function POST(request: NextRequest) {
+    const auth = await requireAdmin(request);
+    if (auth.response) return auth.response;
+    const body = await request.json().catch(() => ({}));
+    if (body?.action !== 'prune-all') {
+        return NextResponse.json({ message: 'Unknown action.' }, { status: 400 });
+    }
+
+    await dbConnect();
+    const defaults = await getBackupDefaults();
+    const servers = await Server.find({ kind: { $ne: 'proxy' } }, 'uniqueId serverName backupPolicy').lean();
+    let pruned = 0;
+    let skipped = 0;
+    const pruneErrors: string[] = [];
+
+    for (const server of servers) {
+        const policy = effectivePolicy(server, defaults);
+        const res = await pruneBackupsDetailed(server.uniqueId, policy.keep);
+        pruned += res.removed;
+        if (res.skippedRunning) skipped += 1;
+        for (const err of res.errors) pruneErrors.push(`${server.serverName}: ${err}`);
+    }
+
+    return NextResponse.json({ success: true, pruned, skipped, pruneErrors });
+}
