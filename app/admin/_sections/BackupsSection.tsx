@@ -50,9 +50,10 @@ interface PruneProgress {
     removed: number;
     failed: number;
     currentFile: string | null;
-    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    phase: 'scanning' | 'deleting' | 'gc' | 'reversing' | 'done';
     errors: string[];
     skippedRunning?: boolean;
+    aborted?: boolean;
     startedAt: string;
     finishedAt: string | null;
 }

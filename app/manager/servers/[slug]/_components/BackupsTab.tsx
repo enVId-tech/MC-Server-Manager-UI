@@ -102,9 +102,10 @@ interface PruneProgress {
     removed: number;
     failed: number;
     currentFile: string | null;
-    phase: 'scanning' | 'deleting' | 'gc' | 'done';
+    phase: 'scanning' | 'deleting' | 'gc' | 'reversing' | 'done';
     errors: string[];
     skippedRunning?: boolean;
+    aborted?: boolean;
     startedAt: string;
     finishedAt: string | null;
 }
@@ -224,11 +225,13 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
         const job = data?.pruneProgress;
         if (prevPruneActive.current && job && !job.active) {
             showNotification({
-                type: job.failed > 0 ? 'warning' : 'success',
+                type: job.aborted || job.failed > 0 ? 'warning' : 'success',
                 title: 'Backups',
-                message: job.total === 0
-                    ? 'Already within the automatic backup limit.'
-                    : `Finished pruning: deleted ${job.removed} of ${job.total} oldest automatic backup${job.total === 1 ? '' : 's'}.${job.failed > 0 ? ` ${job.failed} failed.` : ''}`,
+                message: job.aborted
+                    ? `Prune interrupted — ${job.removed} completed before stop; the in-progress backup was safely reversed.`
+                    : job.total === 0
+                        ? 'Already within the automatic backup limit.'
+                        : `Finished pruning: deleted ${job.removed} of ${job.total} oldest automatic backup${job.total === 1 ? '' : 's'}.${job.failed > 0 ? ` ${job.failed} failed.` : ''}`,
             });
         }
         prevPruneActive.current = Boolean(job?.active);
@@ -701,8 +704,9 @@ export default function BackupsTab({ uniqueId }: { uniqueId: string }) {
                     >
                         <div className={styles.pruneBannerHeader}>
                             <span className={styles.pruneStatus}>
-                                Deleted {pruneProgress.removed} of {pruneProgress.total} oldest automatic backup{pruneProgress.total === 1 ? '' : 's'}
-                                {pruneProgress.failed > 0 ? ` (${pruneProgress.failed} failed)` : ''}.
+                                {pruneProgress.aborted
+                                    ? `Prune interrupted — ${pruneProgress.removed} completed before stop; the in-progress backup was safely reversed.`
+                                    : `Deleted ${pruneProgress.removed} of ${pruneProgress.total} oldest automatic backup${pruneProgress.total === 1 ? '' : 's'}${pruneProgress.failed > 0 ? ` (${pruneProgress.failed} failed)` : ''}.`}
                             </span>
                             <button
                                 type="button"
